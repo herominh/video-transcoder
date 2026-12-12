@@ -1496,6 +1496,135 @@ def test_make_s3_client_when_a_download_reads_in_lanes_should_keep_a_connection_
     assert client.meta.config.max_pool_connections == 2 * storage.DOWNLOAD_LANES
 
 
+def _download_within_a_bound(call: Callable[[], Any]) -> BaseException | None:
+    """Run `call` on a thread of its own and return what it raised (None when it returned); fail the test
+    when it has not ended within PROMPT_S, so that a download that would hang fails instead."""
+    outcome: list[BaseException | None] = []
+
+    def run() -> None:
+        try:
+            call()
+        except BaseException as error:  # noqa: BLE001 - handed to the test's thread
+            outcome.append(error)
+            return
+        outcome.append(None)
+
+    caller = threading.Thread(target=run, name="test-download-caller", daemon=True)
+    caller.start()
+    caller.join(PROMPT_S)
+    assert not caller.is_alive(), "the download did not end"
+    return outcome[0]
+
+
+# How long the read of a lane whose start failed stays in flight once the other lane has ended, when nothing
+# ends it sooner: long enough that a download that did not wait for that lane has returned meanwhile.
+OUTLIVES_THE_OTHER_LANE_S = 0.5
+
+
+@pytest.mark.parametrize(
+    "lane_begins",
+    [
+        pytest.param("before-start-fails", id="lane-began-before-start-failed"),
+        pytest.param("after-start-failed", id="lane-begins-after-start-failed"),
+    ],
+)
+def test_download_when_a_lanes_start_fails_after_its_thread_was_made_should_end_typed_and_leave_no_lane(
+    tmp_path, small_chunks, monkeypatch, lane_begins
+):
+    # Arrange: two lanes and six chunks. The second lane's thread is made and started, and then start()
+    # fails all the same (as when its wait for the new thread cannot allocate a lock). Either that lane has
+    # begun: the first lane holds the first chunk until the second lane reads the second, and the second
+    # lane's read outlasts the first lane; or it is held back from beginning until the download has ended
+    monkeypatch.setattr(storage, "DOWNLOAD_LANES", 2)
+    real_start = threading.Thread.start
+    second_chunk_under_way = threading.Event()
+    held_back = threading.Event()
+    late_lanes: list[threading.Thread] = []
+    returned = threading.Event()
+    touched_after_return: list[int] = []
+
+    def reads(start: int, length: int) -> bytes:
+        if returned.is_set():
+            touched_after_return.append(start)
+        if lane_begins == "before-start-fails" and start == 0:
+            assert second_chunk_under_way.wait(PROMPT_S), "the second lane never began reading"
+        if lane_begins == "before-start-fails" and start == CHUNK_BYTES:
+            second_chunk_under_way.set()
+            _wait_until_lanes_alive_at_most(1)
+            returned.wait(OUTLIVES_THE_OTHER_LANE_S)
+        return bytes(length)
+
+    def made_then_failed(thread: threading.Thread) -> None:
+        if thread.name != f"{storage.DOWNLOAD_LANE_THREAD_PREFIX}-1":
+            real_start(thread)
+            return
+        if lane_begins == "after-start-failed":
+            run = thread.run
+
+            def held_back_run() -> None:
+                assert held_back.wait(PROMPT_S), "the held-back lane was never let go"
+                run()
+
+            thread.run = held_back_run  # type: ignore[method-assign]
+            late_lanes.append(thread)
+            real_start(thread)
+        else:
+            real_start(thread)
+            assert second_chunk_under_way.wait(PROMPT_S), "the second lane never began reading"
+        raise MemoryError()
+
+    source = _StubSource(6 * CHUNK_BYTES, reads)
+    destination = tmp_path / "source"
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", made_then_failed)
+        raised = _download_within_a_bound(
+            lambda: download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+        )
+        lanes_alive_at_return = _lanes_alive() - len(late_lanes)
+        returned.set()
+        held_back.set()
+        for late in late_lanes:
+            late.join(PROMPT_S)
+
+    # Assert: the typed start failure; no lane outlived the download, and a lane let go after it touched nothing
+    assert isinstance(raised, WorkerFailure)
+    failure = raised.failure
+    assert (failure.error_class, failure.code, failure.retryable) == (
+        "resource_exhausted", "storage_request_start_failed", True
+    )
+    assert lanes_alive_at_return == 0
+    _wait_until_lanes_alive_at_most(0)
+    assert touched_after_return == []
+    assert not destination.exists()
+
+
+def test_download_when_a_lanes_failure_cannot_be_kept_should_still_end_and_not_call_the_copy_whole(
+    tmp_path, small_chunks, monkeypatch
+):
+    # Arrange: the only chunk's read fails for good, and keeping that failure fails too (no memory left)
+    source = _StubSource(CHUNK_BYTES, lambda start, length: (_ for _ in ()).throw(_missing()))
+
+    def no_memory_to_keep_it(copy: object, failure: object) -> None:
+        raise MemoryError()
+
+    destination = tmp_path / "source"
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(storage._ParallelCopy, "_record", no_memory_to_keep_it)
+        raised = _download_within_a_bound(
+            lambda: download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+        )
+
+    # Assert: the lane took itself off the count however it ended, so the download ended; short of the source
+    # with nothing kept, it is a bug, never a whole copy
+    assert isinstance(raised, RuntimeError)
+    assert _lanes_alive() == 0
+    assert not destination.exists()
+
+
 def test_download_when_the_source_is_one_chunk_should_read_it_on_one_lane(tmp_path, fake_s3, monkeypatch):
     # Arrange: the whole object fits in one chunk
     real_start = threading.Thread.start

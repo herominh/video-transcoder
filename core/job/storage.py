@@ -621,6 +621,15 @@ def _validated_download(source: object, destination: object) -> int:
     return size_bytes
 
 
+class _LaneTicket:
+    """Whether one lane has begun, and whether its start was given up before it began; read and written only
+    under its download's condition, so that exactly one of the lane and its starter takes it off the count."""
+
+    def __init__(self) -> None:
+        self.began = False
+        self.cancelled = False
+
+
 class _ParallelCopy:
     """One download's lanes and what they share: the next chunk to take, the bytes of whole chunks written,
     the lanes still running, whether the lanes are to stop and every failure recorded, in order, all under
@@ -676,17 +685,24 @@ class _ParallelCopy:
         return written
 
     def _start_lanes(self, lanes: list[threading.Thread]) -> None:
-        """Start min(DOWNLOAD_LANES, chunks) lanes, each added to `lanes` once started. One that cannot be made
+        """Start min(DOWNLOAD_LANES, chunks) lanes, each added to `lanes` once it runs. One that cannot be made
         or started, whatever the error, is recorded as the retryable storage_request_start_failed, which stops
-        the lanes started before it."""
-        start_failed = False
+        the lanes started before it.
+
+        A lane is counted as running before its start, and only one side ever takes it off the count: the lane
+        itself once it ran, or this thread for a lane it knows never ran. Thread.start() can fail after the
+        thread was made (its wait for the new thread allocates a lock), so a failed start is judged under the
+        condition by the lane's ticket: a lane that already began is running, and is kept to be joined; one
+        that did not is cancelled, and ends at once without touching anything should it begin later."""
         for number in range(min(DOWNLOAD_LANES, self._chunk_count)):
+            ticket = _LaneTicket()
             counted = False
+            start_failed = False
             try:
                 # A daemon thread: a lane waits for nothing past the deadline, but never keeps the process from
                 # ending.
                 lane = threading.Thread(
-                    target=self._lane, name=f"{DOWNLOAD_LANE_THREAD_PREFIX}-{number}", daemon=True
+                    target=self._lane, args=(ticket,), name=f"{DOWNLOAD_LANE_THREAD_PREFIX}-{number}", daemon=True
                 )
                 with self._condition:
                     self._running += 1
@@ -696,30 +712,43 @@ class _ParallelCopy:
                 # The interpreter's own text says nothing the typed failure does not (a MemoryError where no
                 # thread could be allocated, a RuntimeError or an OSError where none could be started).
                 start_failed = True
-            if start_failed:
-                if counted:
-                    with self._condition:
-                        self._running -= 1
-                break
-            lanes.append(lane)
-        if start_failed:
+            if not start_failed:
+                lanes.append(lane)
+                continue
+            self._stop()
+            if counted and self._lane_began_or_cancelled(ticket):
+                lanes.append(lane)
             # Recorded once the handler has ended: the interpreter's error is neither cause nor context.
             self._record(WorkerFailure(STORAGE_REQUEST_START_FAILED))
+            return
+
+    def _lane_began_or_cancelled(self, ticket: _LaneTicket) -> bool:
+        """Whether the lane of a start that failed has begun (it is running, and takes itself off the count);
+        else cancel it and take it off the count here, so that it ends untouched should it begin later."""
+        with self._condition:
+            if ticket.began:
+                return True
+            ticket.cancelled = True
+            self._running -= 1
+            self._condition.notify_all()
+            return False
 
     def _report_while_running(self, on_bytes: Callable[[int], None] | None) -> int:
-        """Call `on_bytes`, on this thread, each time the bytes written have grown, until every lane has ended;
-        return the last total reported."""
+        """Call `on_bytes`, on this thread, each time the bytes written have grown, until every lane has ended
+        or the deadline has passed (whatever the count says then, the caller stops and joins the lanes, so no
+        slip of the count can keep this thread waiting); return the last total reported."""
         reported = 0
         while True:
             with self._condition:
                 self._condition.wait_for(
-                    lambda: self._running == 0 or self._written > reported, DOWNLOAD_PROGRESS_WAIT_S
+                    lambda: self._running <= 0 or self._written > reported or self._deadline.expired(),
+                    DOWNLOAD_PROGRESS_WAIT_S,
                 )
                 written, running = self._written, self._running
             if written > reported:
                 _notify(on_bytes, written)
                 reported = written
-            if running == 0:
+            if running <= 0 or self._deadline.expired():
                 return reported
 
     def _raise_recorded_failure(self) -> None:
@@ -728,6 +757,13 @@ class _ParallelCopy:
         with self._condition:
             # Let go of here: a raised error's stack holds this object, which would hold the errors.
             failures, self._failures = self._failures, []
+            written = self._written
+        if not failures and written < self._size_bytes:
+            # The lanes ended short of the source with nothing recorded: they were stopped at the deadline
+            # between two chunks, or a failure could not be kept. Never a whole copy.
+            if self._deadline.expired():
+                raise WorkerFailure(DOWNLOAD_DEADLINE_EXCEEDED)
+            raise RuntimeError("the download's lanes ended short of the source with no failure recorded")
         if not failures:
             return
         ending = next(
@@ -768,20 +804,35 @@ class _ParallelCopy:
             self._stopping = True
             self._condition.notify_all()
 
-    def _lane(self) -> None:
-        """Take, read and write chunks until none is left or the lanes are to stop; record this lane's own failure."""
-        failure: BaseException | _FailedWrite | None = None
-        try:
-            failure = self._copy_chunks()
-        except BaseException as error:  # noqa: BLE001 - recorded, and raised or logged by the caller's thread
-            # Nothing leaves this thread: the interpreter would print an error that escaped it.
-            failure = error
-        if failure is not None:
-            self._record(failure)
-        del failure
+    def _lane(self, ticket: _LaneTicket) -> None:
+        """Take, read and write chunks until none is left or the lanes are to stop; record this lane's own failure.
+        A lane whose start was given up (its ticket cancelled) ends at once, touching nothing: its starter took
+        it off the count. Any other lane takes itself off the count when it ends, however it ends."""
         with self._condition:
-            self._running -= 1
-            self._condition.notify_all()
+            if ticket.cancelled:
+                return
+            ticket.began = True
+        try:
+            failure: BaseException | _FailedWrite | None = None
+            try:
+                failure = self._copy_chunks()
+            except BaseException as error:  # noqa: BLE001 - recorded, and raised or logged by the caller's thread
+                # Nothing leaves this thread: the interpreter would print an error that escaped it.
+                failure = error
+            unkept: str | None = None
+            if failure is not None:
+                try:
+                    self._record(failure)
+                except BaseException as error:  # noqa: BLE001 - nothing leaves this thread
+                    # Only the class is kept: the caller's thread finds the copy short with nothing recorded.
+                    unkept = type(error).__name__
+            del failure
+            if unkept is not None:
+                logger.error("a lane of the download could not keep its failure: %s", unkept)
+        finally:
+            with self._condition:
+                self._running -= 1
+                self._condition.notify_all()
 
     def _copy_chunks(self) -> WorkerFailure | _FailedWrite | None:
         while True:
@@ -814,8 +865,9 @@ class _ParallelCopy:
     def _record(self, failure: BaseException | _FailedWrite) -> None:
         """Record a failure, in order, and stop the lanes: none takes a chunk or makes an attempt from now on."""
         with self._condition:
-            self._failures.append(failure)
+            # The stop first: it holds even should keeping the failure fail.
             self._stopping = True
+            self._failures.append(failure)
             self._condition.notify_all()
 
 
