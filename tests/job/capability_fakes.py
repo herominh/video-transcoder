@@ -344,9 +344,11 @@ class FakeStore:
 
     def get(self, url: str, headers: Mapping[str, str], timeout: tuple[float, float], stream: bool, *,
             stop_line: StopLine) -> FakeResponse:
-        self.gets.append({"url": url, "headers": dict(headers), "timeout": timeout})
-        if self.get_answers:
-            scripted = self.get_answers.pop(0)
+        # A GET is noted and its scripted answer taken in one step: a download reads from several lanes at once.
+        with self._lock:
+            self.gets.append({"url": url, "headers": dict(headers), "timeout": timeout})
+            scripted = self.get_answers.pop(0) if self.get_answers else None
+        if scripted is not None:
             if callable(scripted) and not isinstance(scripted, FakeResponse):
                 scripted = scripted()
             if isinstance(scripted, BaseException):

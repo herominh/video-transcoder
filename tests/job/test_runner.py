@@ -2109,8 +2109,10 @@ def test_run_when_it_fails_after_the_preflight_read_the_whole_object_should_not_
     assert result["source"]["bytes_read"] == len(SOURCE_OBJECT)
 
 
-def test_run_when_the_download_fails_midway_should_say_how_much_of_the_source_it_read(harness):
-    # Arrange: the preflight's read and the first chunk arrive, the second chunk is refused for good
+def test_run_when_the_download_fails_midway_should_say_how_much_of_the_source_it_read(harness, monkeypatch):
+    # Arrange: the preflight's read and the first chunk arrive, the second chunk is refused for good. One lane, so
+    # that the chunks are read in order: the runner's count of what was read is the subject here
+    monkeypatch.setattr(storage_module, "DOWNLOAD_LANES", 1)
     harness.s3.fail_get(3, client_error("AccessDenied", HTTP_FORBIDDEN, "GetObject"))
 
     # Act
@@ -2123,10 +2125,11 @@ def test_run_when_the_download_fails_midway_should_say_how_much_of_the_source_it
 
 
 def test_run_when_the_download_fails_before_it_wrote_what_the_preflight_read_should_report_the_preflights_bytes(
-    harness,
+    harness, monkeypatch
 ):
     # Arrange: the preflight reads two chunks' worth of the object; the download writes its first chunk,
-    # and its second is refused for good
+    # and its second is refused for good (one lane, so that the chunks are read in order)
+    monkeypatch.setattr(storage_module, "DOWNLOAD_LANES", 1)
     harness.stages.probed_bytes = 2 * DOWNLOAD_CHUNK_BYTES
     harness.s3.fail_get(3, client_error("AccessDenied", HTTP_FORBIDDEN, "GetObject"))
 
@@ -3529,16 +3532,18 @@ def test_progress_when_the_renditions_are_encoded_should_count_them_one_by_one(h
 def test_progress_when_the_source_is_downloaded_in_many_chunks_should_report_at_most_once_per_ten_percent(
     harness, monkeypatch
 ):
-    # Arrange: 80 chunks
+    # Arrange: 80 chunks, read several at once, so the download may tell of several chunks in one report
     monkeypatch.setattr(storage_module, "DOWNLOAD_CHUNK_BYTES", len(SOURCE_OBJECT) // 80)
 
     # Act
     harness.run()
 
-    # Assert
+    # Assert: growing, at most one report in each tenth, from nothing to the whole
     downloading = [message for message in harness.progress if message["stage"] == "downloading"]
     percents = [message["stage_progress_pct"] for message in downloading]
-    assert percents == [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+    assert percents == sorted(set(percents)) and percents[0] == 0 and percents[-1] == 100
+    tenth = 100 // PERCENT_STEPS_PER_STAGE
+    assert len({percent // tenth for percent in percents}) == len(percents)
     assert downloading[-1]["counters"]["bytes_downloaded"] == len(SOURCE_OBJECT)
 
 

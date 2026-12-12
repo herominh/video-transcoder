@@ -263,10 +263,12 @@ def test_run_when_the_result_is_stored_should_store_the_bytes_it_returns(harness
 
 
 def test_run_when_the_authority_is_lost_during_the_download_should_read_no_further_chunk(harness, monkeypatch):
-    # Arrange: the source is downloaded in chunks of 1 KiB; at the second chunk 120 s pass and the heartbeat that
-    # follows is refused for good.
+    # Arrange: the source is downloaded in chunks of 1 KiB, several at once; at the download's second read 120 s
+    # pass and the heartbeat that follows is refused for good. Every later read is held until the loss, so that the
+    # other lanes cannot finish the download first.
     monkeypatch.setattr(storage_module, "DOWNLOAD_CHUNK_BYTES", 1024)
     gets_at_loss: list[int] = []
+    lost = threading.Event()
 
     def lose_the_authority() -> None:
         harness.hub.script.append(hub_error(403, "capability_refused", retryable=False))
@@ -274,16 +276,21 @@ def test_run_when_the_authority_is_lost_during_the_download_should_read_no_furth
         harness.clock.advance(HEARTBEAT_INTERVAL_S)
         assert wait_until(lambda: len(harness.hub.requests) > asked)
         gets_at_loss.append(len(harness.store.gets))
+        lost.set()
 
-    harness.store.get_answers.extend([lambda: None, lambda: None, lose_the_authority])
+    def held_until_the_loss() -> None:
+        assert lost.wait(STOPPED_WITHIN_S), "the authority was never lost"
+
+    chunks = len(SOURCE_OBJECT) // 1024
+    harness.store.get_answers.extend([lambda: None, lambda: None, lose_the_authority] + [held_until_the_loss] * chunks)
     # Act
     result = harness.result()
-    # Assert
+    # Assert: after the loss, only reads the other lanes had already begun went out; no lane took a further chunk
     error = result["error"]
     assert (error["class"], error["code"], error["retryable"], error["stage"]) == (
         "authority_refused", "capability_refused", False, "downloading")
-    assert len(harness.store.gets) - gets_at_loss[0] <= 1
-    assert len(harness.store.gets) < len(SOURCE_OBJECT) // 1024
+    assert len(harness.store.gets) - gets_at_loss[0] <= storage_module.DOWNLOAD_LANES - 1
+    assert len(harness.store.gets) < chunks
 
 
 def test_run_when_the_result_is_stored_should_have_ended_the_clients_work_first(harness, monkeypatch):
