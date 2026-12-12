@@ -54,7 +54,7 @@ from core.job import storage
 from core.job.storage import DeadlineSource, download_source, storage_client, upload_client, upload_generation
 from core.package import ManifestOutput
 from core.protocol.settings import StorageProfile
-from core.source_reader import S3RangeSource
+from core.source_reader import S3RangeSource, make_s3_client
 from tests.contract.v2_support import FakeClock
 from tests.job.conftest import (
     MANIFEST_NAME,
@@ -1055,25 +1055,33 @@ def test_download_when_it_reads_a_chunk_should_hold_each_read_to_the_ceiling_of_
 
 
 def test_download_when_no_thread_can_be_started_for_a_read_should_fail_retryably_and_remove_the_file(
-    tmp_path, fake_s3, monkeypatch
+    tmp_path, fake_s3, fixed_factor, monkeypatch
 ):
-    # Arrange: the operating system gives this process no more threads
+    # Arrange: the source's one chunk; its lane starts, but no helper thread can be started for any of its
+    # reads (storage._within)
     destination = tmp_path / "source"
+    real_start = threading.Thread.start
 
-    def no_thread(thread: threading.Thread) -> None:
-        raise RuntimeError(f"can't start new thread for {destination}")
+    def no_thread_for_a_read(thread: threading.Thread) -> None:
+        if thread.name == storage.REQUEST_THREAD_NAME:
+            raise RuntimeError(f"can't start new thread for {destination}")
+        real_start(thread)
+
+    waits = _Waits()
 
     # Act
     with monkeypatch.context() as patched:
-        patched.setattr(threading.Thread, "start", no_thread)
+        patched.setattr(threading.Thread, "start", no_thread_for_a_read)
         with pytest.raises(WorkerFailure) as raised:
-            download_source(_source(fake_s3), destination=destination, deadline=_deadline(), sleep=_Waits())
+            download_source(_source(fake_s3), destination=destination, deadline=_deadline(), sleep=waits)
 
-    # Assert
+    # Assert: a failed attempt that passes, so tried again after each wait (0.5 s and 2 s times the factor
+    # 0.75), then raised as it is; nothing of the interpreter's error goes with it
     failure = raised.value.failure
     assert (failure.error_class, failure.code, failure.retryable) == (
         "resource_exhausted", "storage_request_start_failed", True
     )
+    assert waits.asked == [0.375, 1.5]
     assert str(tmp_path) not in str(raised.value)
     assert raised.value.__cause__ is None and raised.value.__context__ is None
     assert fake_s3.get_calls == []
@@ -1299,6 +1307,7 @@ def test_download_when_progress_is_asked_for_should_call_it_on_the_callers_threa
     [
         pytest.param(RuntimeError("can't start new thread"), id="no-thread"),
         pytest.param(OSError(errno.EAGAIN, "resource temporarily unavailable"), id="no-resource"),
+        pytest.param(MemoryError(), id="no-memory"),
     ],
 )
 def test_download_when_a_lane_cannot_be_started_should_fail_retryably_stop_the_started_lanes_and_leave_no_file(
@@ -1331,6 +1340,160 @@ def test_download_when_a_lane_cannot_be_started_should_fail_retryably_stop_the_s
     assert len(lanes_asked) == 2
     assert _lanes_alive() == 0
     assert not destination.exists()
+
+
+class _CallerInterrupted(BaseException):
+    """What the caller's thread meets in the middle of a download: no Exception, so no handler of the
+    download's takes it for one of its own failures."""
+
+
+def test_download_when_the_callers_thread_is_interrupted_should_stop_and_join_every_lane_before_it_raises(
+    tmp_path, small_chunks, monkeypatch
+):
+    # Arrange: two lanes and six chunks; the first progress report interrupts the caller's thread while the
+    # other lane's read is under way, and that read returns only once the interruption was raised
+    monkeypatch.setattr(storage, "DOWNLOAD_LANES", 2)
+    interrupted = threading.Event()
+    returned = threading.Event()
+    writes_after_return: list[int] = []
+    real_pwrite = os.pwrite
+
+    def noted_pwrite(descriptor: int, data: bytes, offset: int) -> int:
+        if returned.is_set():
+            writes_after_return.append(offset)
+        return real_pwrite(descriptor, data, offset)
+
+    def later_chunks_wait_for_the_interruption(start: int, length: int) -> bytes:
+        if start > 0:
+            assert interrupted.wait(PROMPT_S), "the caller's thread was never interrupted"
+        return bytes(length)
+
+    def interrupt(total_bytes: int) -> None:
+        interrupted.set()
+        raise _CallerInterrupted()
+
+    source = _StubSource(6 * CHUNK_BYTES, later_chunks_wait_for_the_interruption)
+    destination = tmp_path / "source"
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "pwrite", noted_pwrite)
+        with pytest.raises(_CallerInterrupted):
+            download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits(), on_bytes=interrupt)
+        returned.set()
+        lanes_alive_at_return = _lanes_alive()
+
+    # Assert: no lane outlived the download, so none can write to the descriptor the next file gets
+    assert lanes_alive_at_return == 0
+    assert writes_after_return == []
+    assert len(source.reads) < 6
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    "stop_arrives",
+    [
+        pytest.param("before-the-wait", id="before-the-wait"),
+        pytest.param("during-the-wait", id="during-the-wait"),
+    ],
+)
+def test_download_when_another_lane_fails_for_good_should_make_no_further_attempt_of_a_chunk_being_retried(
+    tmp_path, small_chunks, fixed_factor, monkeypatch, stop_arrives
+):
+    # Arrange: two lanes and four chunks. The second chunk's read fails in a way that can pass; the first
+    # chunk's read fails for good, either before the second's failure is decided (its read returns only once
+    # the other lane has ended) or while its lane waits to read it again (the wait returns only then)
+    monkeypatch.setattr(storage, "DOWNLOAD_LANES", 2)
+    second_under_way = threading.Event()
+    in_the_wait = threading.Event()
+
+    def first_fails_for_good_second_can_pass(start: int, length: int) -> bytes:
+        if start == 0:
+            assert second_under_way.wait(PROMPT_S), "the second chunk's read never started"
+            if stop_arrives == "during-the-wait":
+                assert in_the_wait.wait(PROMPT_S), "the second chunk's lane never began its wait"
+            raise _missing()
+        second_under_way.set()
+        if stop_arrives == "before-the-wait":
+            _wait_until_lanes_alive_at_most(1)
+        raise WorkerFailure(Failure("source_unavailable", "short_read", True, "the storage ended the body early"))
+
+    asked: list[float] = []
+
+    def wait_until_the_other_lane_ended(seconds: float) -> None:
+        asked.append(seconds)
+        in_the_wait.set()
+        _wait_until_lanes_alive_at_most(1)
+
+    source = _StubSource(4 * CHUNK_BYTES, first_fails_for_good_second_can_pass)
+    destination = tmp_path / "source"
+
+    # Act
+    failure = _failure_of(
+        lambda: download_source(
+            source, destination=destination, deadline=_deadline(), sleep=wait_until_the_other_lane_ended
+        )
+    )
+
+    # Assert: the final failure, and the second chunk read once: no wait after the stop, no attempt after it
+    assert (failure.error_class, failure.code, failure.retryable) == ("source_unavailable", "source_missing", False)
+    assert source.reads.count((CHUNK_BYTES, CHUNK_BYTES)) == 1
+    assert asked == ([] if stop_arrives == "before-the-wait" else [0.375])
+    assert sorted(set(source.reads)) == [(0, CHUNK_BYTES), (CHUNK_BYTES, CHUNK_BYTES)]
+    assert not destination.exists()
+
+
+def test_download_when_a_lane_ends_on_a_bug_and_another_fills_the_disk_should_fail_full_and_log_the_bug_by_class(
+    tmp_path, small_chunks, monkeypatch, caplog
+):
+    # Arrange: two chunks read together. The second chunk's write fails on a full disk; then the first
+    # chunk's read fails on a bug, in words that quote what it choked on
+    caplog.set_level(logging.DEBUG)
+    destination = tmp_path / "source"
+    both_under_way = threading.Barrier(2, timeout=PROMPT_S)
+    real_pwrite = os.pwrite
+
+    def disk_full_for_the_second_chunk(descriptor: int, data: bytes, offset: int) -> int:
+        if offset == CHUNK_BYTES:
+            raise OSError(errno.ENOSPC, f"no space left for {destination}")
+        return real_pwrite(descriptor, data, offset)
+
+    def first_ends_on_a_bug_once_the_disk_is_full(start: int, length: int) -> bytes:
+        both_under_way.wait()
+        if start == 0:
+            _wait_until_lanes_alive_at_most(1)
+            raise RuntimeError(ERROR_TEXT_CANARY)
+        return bytes(length)
+
+    source = _StubSource(2 * CHUNK_BYTES, first_ends_on_a_bug_once_the_disk_is_full)
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "pwrite", disk_full_for_the_second_chunk)
+        failure = _failure_of(
+            lambda: download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+        )
+
+    # Assert: the full disk is raised; the bug is not lost, but logged by its class and stack alone
+    assert (failure.error_class, failure.code, failure.retryable) == ("resource_exhausted", "scratch_full", True)
+    bug_lines = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(bug_lines) == 1
+    assert "unexpected RuntimeError" in bug_lines[0].getMessage()
+    assert [told for told in (SECRET_CANARY, ENDPOINT_CANARY, str(tmp_path)) if told in caplog.text] == []
+    assert not destination.exists()
+
+
+def test_make_s3_client_when_a_download_reads_in_lanes_should_keep_a_connection_for_each_lane_and_room_for_repeats():
+    # Act
+    client = make_s3_client(
+        endpoint_url="https://storage.example.invalid",
+        region="auto",
+        access_key_id="test-access-key",
+        secret_access_key="test-secret-key",
+    )
+
+    # Assert: twice the lanes, as the 2.2.0 source session keeps
+    assert client.meta.config.max_pool_connections == 2 * storage.DOWNLOAD_LANES
 
 
 def test_download_when_the_source_is_one_chunk_should_read_it_on_one_lane(tmp_path, fake_s3, monkeypatch):
