@@ -390,19 +390,37 @@ PILOT_PROFILE = MediaProfile(
 # capped at the pilot's ladder bitrates, with x264's "fast" preset. The Hub picks one by naming its
 # profile in the dispatch.
 QUALITY_LEVELS = (21, 22, 23, 25)
-QUALITY_PROFILE_VERSION = 1
 QUALITY_ENCODER_PRESET = "fast"
+# Version 1 of the levels takes a source of up to the pilot's 10 GiB; it stays held for the dispatches
+# a Hub that names it still sends. Version 2 is version 1 but for the largest source, 20 GiB: the long
+# media of the Hub's #51 item 7 (four hours at 1080p), which a dispatch's own limits still cap.
+QUALITY_PROFILE_VERSION_1 = 1
+QUALITY_PROFILE_VERSION = 2
+LONG_MEDIA_MAX_SOURCE_BYTES = 20 * GIB
 
 
-def _quality_profile(crf: int) -> MediaProfile:
+def _quality_profile_version_1(crf: int) -> MediaProfile:
     return replace(
         PILOT_PROFILE,
         profile_id=f"{PILOT_PROFILE.profile_id}-crf{crf}",
-        version=QUALITY_PROFILE_VERSION,
+        version=QUALITY_PROFILE_VERSION_1,
         encode=replace(PILOT_PROFILE.encode, encoder_preset=QUALITY_ENCODER_PRESET, crf=crf),
     )
 
 
+def _quality_profile(crf: int) -> MediaProfile:
+    version_1 = _quality_profile_version_1(crf)
+    return replace(
+        version_1,
+        version=QUALITY_PROFILE_VERSION,
+        source=replace(version_1.source, max_source_bytes=LONG_MEDIA_MAX_SOURCE_BYTES),
+    )
+
+
+QUALITY_PROFILES_VERSION_1: tuple[MediaProfile, ...] = tuple(
+    _quality_profile_version_1(level) for level in QUALITY_LEVELS
+)
+# The levels' current version, the one a new dispatch names.
 QUALITY_PROFILES: tuple[MediaProfile, ...] = tuple(_quality_profile(level) for level in QUALITY_LEVELS)
 
 # Fields added after a profile was pinned, by section, each left out of the canonical form while it
@@ -430,8 +448,8 @@ def profile_digest(profile: MediaProfile) -> str:
 
 
 # Every profile revision this worker can run a job with: the pilot at its fixed bitrates, then the
-# quality levels.
-SUPPORTED_PROFILES: tuple[MediaProfile, ...] = (PILOT_PROFILE, *QUALITY_PROFILES)
+# quality levels' version 1, then their version 2.
+SUPPORTED_PROFILES: tuple[MediaProfile, ...] = (PILOT_PROFILE, *QUALITY_PROFILES_VERSION_1, *QUALITY_PROFILES)
 
 
 def supported_profile(profile_id: str, version: int, sha256: str) -> MediaProfile | None:

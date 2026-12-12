@@ -11,6 +11,7 @@ from core import profile as profile_module
 from core.profile import (
     PILOT_PROFILE,
     QUALITY_PROFILES,
+    QUALITY_PROFILES_VERSION_1,
     SUPPORTED_PROFILES,
     MediaProfile,
     profile_digest,
@@ -23,13 +24,24 @@ from core.profile import (
 # refuses (`unsupported_profile`). Never update this value alone.
 PILOT_PROFILE_SHA256 = "7886f49534ee439c96008ac1455447310c0599a03b3c8713a3497e236e063e2f"
 # The quality levels' digests, under the same rule: a change of one is a new revision of that level.
-QUALITY_PROFILE_SHA256 = {
+# Version 1 (sources up to 10 GiB), still held for the dispatches that name it.
+QUALITY_PROFILE_VERSION_1_SHA256 = {
     "pilot-h264-sdr-crf21": "2052c7d13a3af719ca977ea6c5e0047012e90eacc0d4467cf9bc3b8e76e37a9e",
     "pilot-h264-sdr-crf22": "c9e07ef2f7469078f86bbbf72c5b9b5d9c5e0c0c6e1259fdc3f75c714d09bbf8",
     "pilot-h264-sdr-crf23": "41d55d560d9a628a4167ec562d0267b6ea083629acf4b610951e3d94b378c272",
     "pilot-h264-sdr-crf25": "9fe2d74edfa948c44f730dd61aa64f721bb606336491b6a5b7625ce40a6eee16",
 }
-QUALITY_PROFILE_VERSION = 1
+QUALITY_PROFILE_VERSION_1 = 1
+# Version 2 (sources up to 20 GiB, the long media of the Hub's #51 item 7), the version a new dispatch names.
+QUALITY_PROFILE_SHA256 = {
+    "pilot-h264-sdr-crf21": "28cd65a904b25daf6ac9972f271355876edd579f27db8a5d68cbd3234da43fa6",
+    "pilot-h264-sdr-crf22": "9396f1efe403e5424fb2bbda5024b6a406c9f09f4941a9a54e050ee7e5c5d3bc",
+    "pilot-h264-sdr-crf23": "871dfc29efe4fc565dc336594ba833def00a07dfdd29e089a9231c44c2fe0ffb",
+    "pilot-h264-sdr-crf25": "a8e59bee30e64724994c8e375b052fe5f6b8789a7e1e359c305b7a06a384e368",
+}
+QUALITY_PROFILE_VERSION = 2
+TEN_GIB = 10 * 1024**3
+TWENTY_GIB = 20 * 1024**3
 LOWERCASE_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -211,18 +223,70 @@ def test_profile_digest_when_the_profile_is_a_quality_level_should_be_its_pinned
     assert digest == QUALITY_PROFILE_SHA256[level.profile_id]
 
 
-def test_supported_profiles_when_listed_should_be_the_pilot_then_the_four_quality_levels():
+def test_supported_profiles_when_listed_should_be_the_pilot_then_both_versions_of_the_four_quality_levels():
     # Act
     held = [(profile.profile_id, profile.version) for profile in SUPPORTED_PROFILES]
 
     # Assert
     assert held == [
         ("pilot-h264-sdr", 2),
+        ("pilot-h264-sdr-crf21", QUALITY_PROFILE_VERSION_1),
+        ("pilot-h264-sdr-crf22", QUALITY_PROFILE_VERSION_1),
+        ("pilot-h264-sdr-crf23", QUALITY_PROFILE_VERSION_1),
+        ("pilot-h264-sdr-crf25", QUALITY_PROFILE_VERSION_1),
         ("pilot-h264-sdr-crf21", QUALITY_PROFILE_VERSION),
         ("pilot-h264-sdr-crf22", QUALITY_PROFILE_VERSION),
         ("pilot-h264-sdr-crf23", QUALITY_PROFILE_VERSION),
         ("pilot-h264-sdr-crf25", QUALITY_PROFILE_VERSION),
     ]
+
+
+@pytest.mark.parametrize("level", QUALITY_PROFILES_VERSION_1, ids=lambda level: level.profile_id)
+def test_profile_digest_when_the_profile_is_a_quality_levels_version_1_should_keep_its_pinned_value(level):
+    # Act
+    digest = profile_digest(level)
+
+    # Assert: version 1 is what a Hub that names it sends; its digest never moves.
+    assert level.version == QUALITY_PROFILE_VERSION_1
+    assert digest == QUALITY_PROFILE_VERSION_1_SHA256[level.profile_id]
+    assert level.source.max_source_bytes == TEN_GIB
+
+
+@pytest.mark.parametrize("profile_id", sorted(QUALITY_PROFILE_VERSION_1_SHA256))
+def test_supported_profile_when_the_triple_is_a_quality_levels_version_1_should_return_that_version(profile_id):
+    # Act
+    found = supported_profile(profile_id, QUALITY_PROFILE_VERSION_1, QUALITY_PROFILE_VERSION_1_SHA256[profile_id])
+
+    # Assert
+    assert found is not None
+    assert (found.profile_id, found.version) == (profile_id, QUALITY_PROFILE_VERSION_1)
+    assert found in QUALITY_PROFILES_VERSION_1
+
+
+@pytest.mark.parametrize("profile_id", sorted(QUALITY_PROFILE_SHA256))
+def test_supported_profile_when_version_1_is_named_with_version_2s_digest_should_return_none(profile_id):
+    # Act
+    found = supported_profile(profile_id, QUALITY_PROFILE_VERSION_1, QUALITY_PROFILE_SHA256[profile_id])
+
+    # Assert
+    assert found is None
+
+
+@pytest.mark.parametrize("level", QUALITY_PROFILES, ids=lambda level: level.profile_id)
+def test_quality_level_version_2_when_compared_with_its_version_1_should_differ_only_in_version_and_largest_source(level):
+    # Arrange
+    version_1 = next(held for held in QUALITY_PROFILES_VERSION_1 if held.profile_id == level.profile_id)
+
+    # Act
+    differing = {
+        path
+        for path in _flattened(dataclasses.asdict(version_1)).keys() | _flattened(dataclasses.asdict(level)).keys()
+        if _flattened(dataclasses.asdict(version_1)).get(path) != _flattened(dataclasses.asdict(level)).get(path)
+    }
+
+    # Assert
+    assert differing == {"version", "source.max_source_bytes"}
+    assert level.source.max_source_bytes == TWENTY_GIB
 
 
 @pytest.mark.parametrize("profile_id", sorted(QUALITY_PROFILE_SHA256))
@@ -237,9 +301,9 @@ def test_supported_profile_when_the_triple_is_a_quality_levels_should_return_tha
 
 
 @pytest.mark.parametrize("profile_id", sorted(QUALITY_PROFILE_SHA256))
-def test_supported_profile_when_a_quality_level_is_named_with_version_2_should_return_none(profile_id):
+def test_supported_profile_when_a_quality_level_is_named_with_version_3_should_return_none(profile_id):
     # Act
-    found = supported_profile(profile_id, 2, QUALITY_PROFILE_SHA256[profile_id])
+    found = supported_profile(profile_id, 3, QUALITY_PROFILE_SHA256[profile_id])
 
     # Assert
     assert found is None
@@ -258,7 +322,7 @@ def test_supported_profile_when_a_quality_level_is_named_with_another_levels_dig
 
 
 @pytest.mark.parametrize("level", QUALITY_PROFILES, ids=lambda level: level.profile_id)
-def test_quality_level_when_compared_with_the_pilot_should_differ_only_in_id_version_preset_and_crf(level):
+def test_quality_level_when_compared_with_the_pilot_should_differ_only_in_id_version_preset_crf_and_largest_source(level):
     # Arrange
     pilot = _flattened(dataclasses.asdict(PILOT_PROFILE))
     quality = _flattened(dataclasses.asdict(level))
@@ -267,7 +331,8 @@ def test_quality_level_when_compared_with_the_pilot_should_differ_only_in_id_ver
     differing = {path for path in pilot.keys() | quality.keys() if pilot.get(path) != quality.get(path)}
 
     # Assert
-    assert differing == {"profile_id", "version", "encode.encoder_preset", "encode.crf"}
+    # The version may equal the pilot's (both are 2), so it is left out of the comparison.
+    assert differing - {"version"} == {"profile_id", "encode.encoder_preset", "encode.crf", "source.max_source_bytes"}
     assert (quality["version"], quality["encode.encoder_preset"]) == (QUALITY_PROFILE_VERSION, "fast")
     assert quality["profile_id"] == f"pilot-h264-sdr-crf{quality['encode.crf']}"
 
@@ -283,6 +348,7 @@ def test_profile_digest_when_a_quality_levels_crf_changes_should_change():
     # Assert
     assert digest != profile_digest(level)
     assert digest not in QUALITY_PROFILE_SHA256.values()
+    assert digest not in QUALITY_PROFILE_VERSION_1_SHA256.values()
 
 
 def test_profile_digest_when_the_pilot_gains_a_crf_should_change():
