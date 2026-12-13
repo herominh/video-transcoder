@@ -39,9 +39,11 @@ The 2.2.0 upload through URLs (core/job/url_upload.py) is counted here too, unch
 gives up is closed with its lane's HTTP session at once, its thread then ending as soon as it returns.
 
 download_source() copies the source into the scratch directory through RangeSource.read(), so every byte
-arrives through the reader's own checks: in production an S3RangeSource, whose ranged reads are each
-conditional on the recorded ETag. A source that changed while it was read fails the job. The close of
-the file is its last write: one that fails after the whole copy is a failed write, and no file is left.
+arrives through the reader's own checks: in production an S3RangeSource or a UrlRangeSource, whose ranged
+reads are each conditional on the recorded ETag. It reads DOWNLOAD_LANES chunks at once, each lane a thread
+that writes the chunks it read at their own offsets, so the source must take concurrent reads (both
+readers do). A source that changed while it was read fails the job. The close of the file is its last
+write: one that fails after the whole copy is a failed write, and no file is left.
 
 upload_generation() stores exactly the files the manifest lists and then the manifest, each under
 `<prefix>/<relative path>` (contract README 15.1, rule 3: every object a runtime writes has a key that
@@ -87,6 +89,7 @@ import random
 import re
 import stat
 import threading
+import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,6 +121,17 @@ from core.source_reader import (
 logger = logging.getLogger(__name__)
 
 DOWNLOAD_CHUNK_BYTES = 8 * MIB
+# How many chunks of the source are read at once (download_source()), each lane a thread of its own. Through a
+# presigned URL one stream gave some 6.5 MB/s on RunPod (some 10 MB/s measured locally), while parallel range reads
+# scale (4 lanes some 32 MB/s locally, capped by the local line), and the Hub budgets the stage at 8 MiB/s: a 4-hour,
+# 21 GB source read one chunk at a time ran out of that budget. The 2.2.0 source session keeps a connection for each
+# lane (core/job/runner.py url_session()).
+DOWNLOAD_LANES = 8
+# The longest the caller's thread waits for the lanes before it looks again (a lane wakes it at once when a chunk
+# was written or the lane ended): a belt, not a pace.
+DOWNLOAD_PROGRESS_WAIT_S = 0.5
+# The name every lane of a download starts with.
+DOWNLOAD_LANE_THREAD_PREFIX = "vh-download-lane"
 # How long the job waits before it makes a failed request again, in seconds: one entry for each further
 # attempt. So one chunk's read is tried twice more at most after a failure the source calls retryable,
 # and one object's upload three times more after a failed request (a failed upload throws away a
@@ -350,9 +364,10 @@ def _retry_after_s(error: BotoCoreError | ClientError) -> float:
 
 # How many requests this process stopped waiting for while they still ran, at the deadline or at their
 # ceiling (_within). It only grows. Under a lock, because two threads can stop waiting at the same
-# instant: the preflight's reads wait on the threads of its loopback server (core/probe.py), which the
-# preflight does not wait for when it ends, so one of them may still be waiting when the job's own
-# thread waits for a download's read, and both wait to the execution's one deadline.
+# instant: the lanes of a download each wait for a read of their own, and the preflight's reads wait on
+# the threads of its loopback server (core/probe.py), which the preflight does not wait for when it ends,
+# so one of them may still be waiting when the download's lanes wait for theirs, all to the execution's
+# one deadline.
 _abandoned_requests = 0
 _abandoned_requests_lock = threading.Lock()
 
@@ -527,19 +542,37 @@ def download_source(
 ) -> int:
     """Copy the whole source object to the new file `destination` and return the bytes written.
 
-    The object is read in order, DOWNLOAD_CHUNK_BYTES at a time, only through `source.read()`. A chunk
-    whose read fails with a retryable WorkerFailure is read again, once for each entry of
-    DOWNLOAD_RETRY_WAITS_S at most and each time only after a wait: that entry's seconds times a factor
-    drawn between RETRY_JITTER_MIN and RETRY_JITTER_MAX, waited through `sleep(seconds)`. A wait that
-    would not end before `deadline` is not made: the chunk is not read again, and its read's last
-    failure is raised as it is. Every other failure of a read ends the download at once, with no wait.
+    The object is read DOWNLOAD_CHUNK_BYTES at a time, only through `source.read()`, by DOWNLOAD_LANES
+    lanes at once (no more lanes than chunks): each lane is a thread that takes the next chunk not yet
+    taken, in ascending order, reads it and writes it at its own offset of the file, then takes the next.
+    So chunks may arrive and be written in any order, and the file is whole only once every chunk is;
+    `source` must take reads from several threads at once. A chunk whose read fails with a retryable
+    WorkerFailure is read again by its lane, once for each entry of DOWNLOAD_RETRY_WAITS_S at most and
+    each time only after a wait: that entry's seconds times a factor drawn between RETRY_JITTER_MIN and
+    RETRY_JITTER_MAX, waited through `sleep(seconds)` on the lane's thread, while the other lanes go on.
+    A wait that would not end before `deadline` is not made: the chunk is not read again, and its read's
+    last failure is the download's. Every other failure of a read ends the download, with no wait.
 
     No read starts once `deadline` has passed, and a read still in flight when it passes is abandoned
     (_within). A read that has not ended at the ceiling of its length (_request_ceiling_s) while the
     deadline still has time left is abandoned as well and is a failed attempt of the retryable kind
     (source_unavailable / source_read_stalled). The chunk may then be read again while the abandoned
-    read still runs, which is safe: whatever an abandoned read returns is dropped. `on_bytes` is called
-    with the bytes written so far after each chunk.
+    read still runs, which is safe: whatever an abandoned read returns is dropped.
+
+    The first failure of any lane (a failed read, a chunk of another length than asked, a failed write, a
+    bug) stops the rest: no lane takes a chunk from then on, a lane between two attempts of its chunk
+    makes no further wait or attempt, and a chunk read after it is not written. The reads in flight end,
+    or are abandoned at the deadline or their ceiling as above; once every lane has ended, a full scratch
+    disk is raised if any lane met one, else the first failure recorded, a bug as the very error it is,
+    and every other bug recorded is logged by its class and stack. A lane that cannot be made or started,
+    whatever the error, is such a failure too (resource_exhausted / storage_request_start_failed,
+    retryable). Whatever way the caller's thread leaves the copy, an error of its own included, every lane
+    started is told to stop and waited for before the file is closed: none can write to a descriptor the
+    process opens next under the same number.
+
+    `on_bytes` is called on the caller's thread only, never on a lane's: with the bytes of whole chunks
+    written so far, each time that total has grown, so its calls increase, and the last one of a copy
+    that succeeded is the source's size.
 
     Raises WorkerFailure for a failed read, a chunk of another length than asked (the object is not the
     recorded size), a passed deadline and a failed write; the partial file is removed first. The close
@@ -553,7 +586,7 @@ def download_source(
     descriptor = _created_source_file(destination)
     copy_error: BaseException | None = None
     try:
-        written = _copy_source(source, size_bytes, descriptor, deadline, sleep, on_bytes)
+        written = _ParallelCopy(source, size_bytes, descriptor, deadline, sleep).run(on_bytes)
     except BaseException as error:  # noqa: BLE001 - kept, and raised again below as it is
         copy_error = error
     if copy_error is not None:
@@ -588,38 +621,275 @@ def _validated_download(source: object, destination: object) -> int:
     return size_bytes
 
 
-def _copy_source(
-    source: RangeSource,
-    size_bytes: int,
-    descriptor: int,
-    deadline: Deadline,
-    sleep: Callable[[float], None],
-    on_bytes: Callable[[int], None] | None,
-) -> int:
-    written = 0
-    while written < size_bytes:
-        length = min(DOWNLOAD_CHUNK_BYTES, size_bytes - written)
-        data = _read_chunk(source, written, length, deadline, sleep)
-        if len(data) != length:
-            raise WorkerFailure(
-                Failure(
-                    "source_integrity_mismatch", "source_size_mismatch", False,
-                    f"the source gave {len(data)} bytes where {length} were read",
+class _LaneTicket:
+    """Whether one lane has begun, and whether its start was given up before it began; read and written only
+    under its download's condition, so that exactly one of the lane and its starter takes it off the count."""
+
+    def __init__(self) -> None:
+        self.began = False
+        self.cancelled = False
+
+
+class _ParallelCopy:
+    """One download's lanes and what they share: the next chunk to take, the bytes of whole chunks written,
+    the lanes still running, whether the lanes are to stop and every failure recorded, in order, all under
+    one condition, which wakes the caller's thread whenever a chunk was written, a failure recorded or a
+    lane ended.
+
+    A failure is kept as it came: a WorkerFailure or a bug as the error itself, a failed write as what is
+    kept of the operating system's error (_FailedWrite), never that error, whose text may name a path.
+    """
+
+    def __init__(
+        self,
+        source: RangeSource,
+        size_bytes: int,
+        descriptor: int,
+        deadline: Deadline,
+        sleep: Callable[[float], None],
+    ) -> None:
+        self._source = source
+        self._size_bytes = size_bytes
+        self._descriptor = descriptor
+        self._deadline = deadline
+        self._sleep = sleep
+        self._chunk_count = -(-size_bytes // DOWNLOAD_CHUNK_BYTES)
+        self._condition = threading.Condition()
+        self._next_chunk = 0
+        self._written = 0
+        self._running = 0
+        self._stopping = False
+        self._failures: list[BaseException | _FailedWrite] = []
+
+    def run(self, on_bytes: Callable[[int], None] | None) -> int:
+        """Run the lanes to their end and return the bytes written; raise the failure that ended the copy.
+
+        Whatever way this thread leaves, an error of its own included (one that leaves a lane's start or
+        the wait for the lanes), every lane started is told to stop and waited for first: the caller closes
+        the file and removes it next, and a lane that still wrote would write to whatever file the process
+        opens next under the same descriptor."""
+        lanes: list[threading.Thread] = []
+        reported = 0
+        try:
+            self._start_lanes(lanes)
+            reported = self._report_while_running(on_bytes)
+        finally:
+            self._stop()
+            for lane in lanes:
+                lane.join()
+        with self._condition:
+            written = self._written
+        if written > reported:
+            _notify(on_bytes, written)
+        self._raise_recorded_failure()
+        return written
+
+    def _start_lanes(self, lanes: list[threading.Thread]) -> None:
+        """Start min(DOWNLOAD_LANES, chunks) lanes, each added to `lanes` once it runs. One that cannot be made
+        or started, whatever the error, is recorded as the retryable storage_request_start_failed, which stops
+        the lanes started before it.
+
+        A lane is counted as running before its start, and only one side ever takes it off the count: the lane
+        itself once it ran, or this thread for a lane it knows never ran. Thread.start() can fail after the
+        thread was made (its wait for the new thread allocates a lock), so a failed start is judged under the
+        condition by the lane's ticket: a lane that already began is running, and is kept to be joined; one
+        that did not is cancelled, and ends at once without touching anything should it begin later."""
+        for number in range(min(DOWNLOAD_LANES, self._chunk_count)):
+            ticket = _LaneTicket()
+            counted = False
+            start_failed = False
+            try:
+                # A daemon thread: a lane waits for nothing past the deadline, but never keeps the process from
+                # ending.
+                lane = threading.Thread(
+                    target=self._lane, args=(ticket,), name=f"{DOWNLOAD_LANE_THREAD_PREFIX}-{number}", daemon=True
                 )
-            )
-        failed_write = _failed_write_of(descriptor, data)
-        if failed_write is not None:
-            raise _source_write_failure(failed_write)
-        written += length
-        _notify(on_bytes, written)
-    return written
+                with self._condition:
+                    self._running += 1
+                counted = True
+                lane.start()
+            except Exception:  # noqa: BLE001 - any error of a thread's making is the one typed failure
+                # The interpreter's own text says nothing the typed failure does not (a MemoryError where no
+                # thread could be allocated, a RuntimeError or an OSError where none could be started).
+                start_failed = True
+            if not start_failed:
+                lanes.append(lane)
+                continue
+            self._stop()
+            if counted and self._lane_began_or_cancelled(ticket):
+                lanes.append(lane)
+            # Recorded once the handler has ended: the interpreter's error is neither cause nor context.
+            self._record(WorkerFailure(STORAGE_REQUEST_START_FAILED))
+            return
+
+    def _lane_began_or_cancelled(self, ticket: _LaneTicket) -> bool:
+        """Whether the lane of a start that failed has begun (it is running, and takes itself off the count);
+        else cancel it and take it off the count here, so that it ends untouched should it begin later."""
+        with self._condition:
+            if ticket.began:
+                return True
+            ticket.cancelled = True
+            self._running -= 1
+            self._condition.notify_all()
+            return False
+
+    def _report_while_running(self, on_bytes: Callable[[int], None] | None) -> int:
+        """Call `on_bytes`, on this thread, each time the bytes written have grown, until every lane has ended
+        or the deadline has passed (whatever the count says then, the caller stops and joins the lanes, so no
+        slip of the count can keep this thread waiting); return the last total reported."""
+        reported = 0
+        while True:
+            with self._condition:
+                self._condition.wait_for(
+                    lambda: self._running <= 0 or self._written > reported or self._deadline.expired(),
+                    DOWNLOAD_PROGRESS_WAIT_S,
+                )
+                written, running = self._written, self._running
+            if written > reported:
+                _notify(on_bytes, written)
+                reported = written
+            if running <= 0 or self._deadline.expired():
+                return reported
+
+    def _raise_recorded_failure(self) -> None:
+        """Raise a full scratch disk if a lane met one, else the first failure recorded, if any; first log every
+        bug recorded that is not the one raised, so that none goes unlogged."""
+        with self._condition:
+            # Let go of here: a raised error's stack holds this object, which would hold the errors.
+            failures, self._failures = self._failures, []
+            written = self._written
+        if not failures and written < self._size_bytes:
+            # The lanes ended short of the source with nothing recorded: they were stopped at the deadline
+            # between two chunks, or a failure could not be kept. Never a whole copy.
+            if self._deadline.expired():
+                raise WorkerFailure(DOWNLOAD_DEADLINE_EXCEEDED)
+            raise RuntimeError("the download's lanes ended short of the source with no failure recorded")
+        if not failures:
+            return
+        ending = next(
+            (failure for failure in failures if isinstance(failure, _FailedWrite) and failure.disk_full),
+            failures[0],
+        )
+        for failure in failures:
+            is_bug = isinstance(failure, BaseException) and not isinstance(failure, WorkerFailure)
+            if is_bug and failure is not ending:
+                # Logged here, where no `except` block is open, by its class and stack only: its own text can
+                # quote anything it choked on.
+                logger.error("a lane of the download ended on an unexpected %s", _bug_report(failure))
+        del failure
+        failures.clear()
+        if isinstance(ending, _FailedWrite):
+            raise _source_write_failure(ending)
+        try:
+            raise ending
+        finally:
+            del ending
+
+    def _taken_chunk(self) -> int | None:
+        """The next chunk for a lane, in ascending order; None once every chunk was taken or the lanes are to stop."""
+        with self._condition:
+            if self._stopping or self._next_chunk >= self._chunk_count:
+                return None
+            index = self._next_chunk
+            self._next_chunk += 1
+            return index
+
+    def _stopped(self) -> bool:
+        """Whether the lanes are to stop: a failure was recorded, or the caller's thread is leaving."""
+        with self._condition:
+            return self._stopping
+
+    def _stop(self) -> None:
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
+
+    def _lane(self, ticket: _LaneTicket) -> None:
+        """Take, read and write chunks until none is left or the lanes are to stop; record this lane's own failure.
+        A lane whose start was given up (its ticket cancelled) ends at once, touching nothing: its starter took
+        it off the count. Any other lane takes itself off the count when it ends, however it ends."""
+        with self._condition:
+            if ticket.cancelled:
+                return
+            ticket.began = True
+        try:
+            failure: BaseException | _FailedWrite | None = None
+            try:
+                failure = self._copy_chunks()
+            except BaseException as error:  # noqa: BLE001 - recorded, and raised or logged by the caller's thread
+                # Nothing leaves this thread: the interpreter would print an error that escaped it.
+                failure = error
+            unkept: str | None = None
+            if failure is not None:
+                try:
+                    self._record(failure)
+                except BaseException as error:  # noqa: BLE001 - nothing leaves this thread
+                    # Only the class is kept: the caller's thread finds the copy short with nothing recorded.
+                    unkept = type(error).__name__
+            del failure
+            if unkept is not None:
+                logger.error("a lane of the download could not keep its failure: %s", unkept)
+        finally:
+            with self._condition:
+                self._running -= 1
+                self._condition.notify_all()
+
+    def _copy_chunks(self) -> WorkerFailure | _FailedWrite | None:
+        while True:
+            index = self._taken_chunk()
+            if index is None:
+                return None
+            start = index * DOWNLOAD_CHUNK_BYTES
+            length = min(DOWNLOAD_CHUNK_BYTES, self._size_bytes - start)
+            data = _read_chunk(self._source, start, length, self._deadline, self._sleep, stopped=self._stopped)
+            if data is None:
+                # The lanes were told to stop between two attempts of this chunk: nothing more of it is asked.
+                return None
+            if len(data) != length:
+                return WorkerFailure(
+                    Failure(
+                        "source_integrity_mismatch", "source_size_mismatch", False,
+                        f"the source gave {len(data)} bytes where {length} were read",
+                    )
+                )
+            if self._stopped():
+                # Another lane failed meanwhile: the copy is given up, so the chunk is not written.
+                return None
+            failed_write = _failed_write_of(self._descriptor, data, start)
+            if failed_write is not None:
+                return failed_write
+            with self._condition:
+                self._written += length
+                self._condition.notify_all()
+
+    def _record(self, failure: BaseException | _FailedWrite) -> None:
+        """Record a failure, in order, and stop the lanes: none takes a chunk or makes an attempt from now on."""
+        with self._condition:
+            # The stop first: it holds even should keeping the failure fail.
+            self._stopping = True
+            self._failures.append(failure)
+            self._condition.notify_all()
+
+
+def _bug_report(error: BaseException) -> str:
+    """Where an unexpected error came from, without a word of what it says: its class name and its stack (file
+    names, line numbers and source lines). Its own text is not part of it."""
+    return f"{type(error).__name__}\n{''.join(traceback.format_tb(error.__traceback__))}".rstrip("\n")
 
 
 def _read_chunk(
-    source: RangeSource, start: int, length: int, deadline: Deadline, sleep: Callable[[float], None]
-) -> bytes:
+    source: RangeSource,
+    start: int,
+    length: int,
+    deadline: Deadline,
+    sleep: Callable[[float], None],
+    *,
+    stopped: Callable[[], bool],
+) -> bytes | None:
     """One chunk through the source's own checks, each read held to the deadline and to the ceiling of
-    its length, read again only after a failure it calls retryable and the wait that follows it.
+    its length, read again only after a failure it calls retryable and the wait that follows it; None,
+    with no further wait or attempt, once `stopped()` says the download is given up (it is asked before
+    each attempt and before each wait).
 
     A read that stalled (it outlasted its ceiling while the deadline had time left) is such a failure.
     It may still be running when the chunk is read again: its bytes are dropped, so only the read
@@ -627,6 +897,8 @@ def _read_chunk(
     before the deadline, the last failure is raised as it is, a stalled read's included."""
     nominal_waits_s = iter(DOWNLOAD_RETRY_WAITS_S)
     while True:
+        if stopped():
+            return None
         if deadline.expired():
             raise WorkerFailure(DOWNLOAD_DEADLINE_EXCEEDED)
         try:
@@ -643,6 +915,9 @@ def _read_chunk(
                 raise
             # Only the typed failure is kept past this block, not the error that carried it.
             failure = failed.failure
+        if stopped():
+            # Another lane's failure ends the download: this one's passing failure is not waited out.
+            return None
         logger.warning(
             "a read of the source failed and is tried again after %.3f s: %s/%s",
             wait_s, failure.error_class, failure.code,
@@ -650,14 +925,17 @@ def _read_chunk(
         sleep(wait_s)
 
 
-def _write_all(descriptor: int, data: bytes) -> None:
-    """Write every byte of `data`, however few of them each call takes."""
+def _write_all_at(descriptor: int, data: bytes, offset: int) -> None:
+    """Write every byte of `data` at `offset` of the file, however few of them each call takes. Positional
+    (os.pwrite), so lanes that write at once never move each other's place in the file."""
     remaining = memoryview(data)
+    position = offset
     while remaining:
-        written = os.write(descriptor, remaining)
+        written = os.pwrite(descriptor, remaining, position)
         if written <= 0:
             raise OSError(errno.EIO, "a write made no progress")
         remaining = remaining[written:]
+        position += written
 
 
 @dataclass(frozen=True)
@@ -685,11 +963,11 @@ def _created_source_file(destination: Path) -> int:
     raise _source_write_failure(failed)
 
 
-def _failed_write_of(descriptor: int, data: bytes) -> _FailedWrite | None:
-    """Write a chunk to the source file: None once every byte of it is written, and what is kept of
-    the operating system's error when the write fails."""
+def _failed_write_of(descriptor: int, data: bytes, offset: int) -> _FailedWrite | None:
+    """Write a chunk to the source file at its own offset: None once every byte of it is written, and what
+    is kept of the operating system's error when the write fails."""
     try:
-        _write_all(descriptor, data)
+        _write_all_at(descriptor, data, offset)
     except OSError as error:
         return _FailedWrite.of(error)
     return None

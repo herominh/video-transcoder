@@ -292,6 +292,10 @@ class FakeS3:
     `NoSuchKey` (404) for an object it does not hold. put_object() reads the body it is given and records
     the call. fail_get() and fail_put() make one numbered call (the first is 1), or every call from that
     number on, raise instead; a failing put reads half of the body first, as a broken connection would.
+    fail_range() makes the reads of one range raise, its next `times` reads or every one (called again
+    for the same range, it queues behind what was asked before): a download reads its chunks from several
+    threads at once, so only a range names a chunk's read whatever the order the reads come in. A read is
+    counted and judged under a lock, so its number is its own.
     """
 
     def __init__(self) -> None:
@@ -300,6 +304,8 @@ class FakeS3:
         self._put_failures: dict[int, Exception] = {}
         self._gets_fail_from: tuple[int, Exception] | None = None
         self._puts_fail_from: tuple[int, Exception] | None = None
+        self._range_failures: dict[str, list[tuple[int | None, Exception]]] = {}
+        self._get_lock = threading.Lock()
         self.get_calls: list[dict[str, str]] = []
         self.put_calls: list[PutCall] = []
 
@@ -312,6 +318,11 @@ class FakeS3:
             self._gets_fail_from = (call_number, error)
         else:
             self._get_failures[call_number] = error
+
+    def fail_range(self, byte_range: str, error: Exception, *, times: int | None = None) -> None:
+        """Make the reads of `byte_range` (as the Range header names it) raise `error`: the next `times` of
+        them, or every one when `times` is None, once what was asked before for the range is used up."""
+        self._range_failures.setdefault(byte_range, []).append((times, error))
 
     def fail_put(self, call_number: int, error: Exception, *, and_every_later_one: bool = False) -> None:
         if and_every_later_one:
@@ -330,11 +341,14 @@ class FakeS3:
         return [call for call in self.put_calls if not call.failed]
 
     def get_object(self, *, Bucket: str, Key: str, Range: str, IfMatch: str) -> dict[str, Any]:  # noqa: N803
-        self.get_calls.append({"Bucket": Bucket, "Key": Key, "Range": Range, "IfMatch": IfMatch})
-        failure = self._failure_of(len(self.get_calls), self._get_failures, self._gets_fail_from)
+        with self._get_lock:
+            self.get_calls.append({"Bucket": Bucket, "Key": Key, "Range": Range, "IfMatch": IfMatch})
+            failure = self._failure_of(len(self.get_calls), self._get_failures, self._gets_fail_from)
+            if failure is None:
+                failure = self._range_failure_of(Range)
+            held = self._objects.get((Bucket, Key))
         if failure is not None:
             raise failure
-        held = self._objects.get((Bucket, Key))
         if held is None:
             raise client_error("NoSuchKey", HTTP_NOT_FOUND, "GetObject")
         data, etag = held
@@ -363,6 +377,17 @@ class FakeS3:
         if failure is not None:
             raise failure
         return {"ResponseMetadata": {"HTTPStatusCode": HTTP_OK}}
+
+    def _range_failure_of(self, byte_range: str) -> Exception | None:
+        queued = self._range_failures.get(byte_range, [])
+        while queued and queued[0][0] == 0:
+            queued.pop(0)
+        if not queued:
+            return None
+        times, error = queued[0]
+        if times is not None:
+            queued[0] = (times - 1, error)
+        return error
 
     @staticmethod
     def _failure_of(

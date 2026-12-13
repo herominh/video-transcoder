@@ -143,6 +143,7 @@ from .reservation import encode_mode, rendition_reservation, scratch_free_bytes
 from .scratch import hold_scratch_lock, release_scratch_lock, scratch_prefix
 from .storage import (
     DISK_FULL_ERRNOS,
+    DOWNLOAD_LANES,
     SCRATCH_FULL,
     DeadlineSource,
     abandoned_requests,
@@ -182,11 +183,12 @@ DEADLINE_EXCEEDED_CLASS = "deadline_exceeded"
 # start's wall time is never taken as less (an absurd reading far in the past).
 LEAST_COUNTABLE_S = -sys.float_info.max / MS_PER_SECOND
 SPENT_BEFORE_START_DETAIL = "{detail}; the start had spent {spent_s} s of its {limit_s} s before the execution began"
-# The connections the shared session of a 2.2.0 execution keeps per host: its source reads alone (UrlRangeSource), the
-# room they had beside the PUTs before each lane of the upload was given a session of its own (upload_session()). The
-# reads go one at a time (the preflight's under its loopback server's fetch lock, the download's in order), and a read
-# given up at its ceiling may still hold its connection while the next one opens: four leave room for that.
-URL_SESSION_CONNECTIONS = 4
+# The connections the shared session of a 2.2.0 execution keeps per host: its source reads alone (UrlRangeSource); each
+# lane of the upload has a session of its own (upload_session()). The preflight's reads go one at a time (under its
+# loopback server's fetch lock), the download's DOWNLOAD_LANES at once (storage.download_source()), and a read given up
+# at its ceiling may still hold its connection while its lane's repeat opens one: twice the lanes leave each lane a
+# kept connection, and room for that.
+URL_SESSION_CONNECTIONS = 2 * DOWNLOAD_LANES
 # The connections the session of one lane of a 2.2.0 upload keeps: a lane makes one request at a time, so cutting its
 # session when its PUT is given up cuts exactly that request (core/job/url_upload.py).
 UPLOAD_SESSION_CONNECTIONS = 1

@@ -54,7 +54,7 @@ from core.job import storage
 from core.job.storage import DeadlineSource, download_source, storage_client, upload_client, upload_generation
 from core.package import ManifestOutput
 from core.protocol.settings import StorageProfile
-from core.source_reader import S3RangeSource
+from core.source_reader import S3RangeSource, make_s3_client
 from tests.contract.v2_support import FakeClock
 from tests.job.conftest import (
     MANIFEST_NAME,
@@ -531,6 +531,27 @@ def _never_answered(hold: _Hold) -> Callable[[int, int], bytes]:
     return never
 
 
+def _ranges_read(fake: FakeS3) -> list[str]:
+    """The Range of every read the fake storage was asked for, in the order they came."""
+    return [call["Range"] for call in fake.get_calls]
+
+
+class _ReplacedBefore:
+    """A RangeSource that does `change()` just before it reads the chunk starting at `start`, then reads it
+    through `inner` like every other."""
+
+    def __init__(self, inner: S3RangeSource, start: int, change: Callable[[], None]) -> None:
+        self.size_bytes = inner.size_bytes
+        self._inner = inner
+        self._start = start
+        self._change = change
+
+    def read(self, start: int, length: int) -> bytes:
+        if start == self._start:
+            self._change()
+        return self._inner.read(start, length)
+
+
 class _StubSource:
     """A RangeSource that answers every read with what its `answer` function gives."""
 
@@ -556,7 +577,8 @@ def test_download_when_the_source_spans_several_chunks_should_write_exactly_its_
     # Assert
     assert destination.read_bytes() == OBJECT
     assert written == len(OBJECT)
-    assert [call["Range"] for call in fake_s3.get_calls] == [
+    # Each chunk read once, in whatever order the lanes' reads came
+    assert sorted(call["Range"] for call in fake_s3.get_calls) == [
         "bytes=0-999", "bytes=1000-1999", "bytes=2000-2999", f"bytes=3000-{len(OBJECT) - 1}"
     ]
 
@@ -586,8 +608,8 @@ def test_download_when_it_creates_the_file_should_make_it_readable_by_its_owner_
 def test_download_when_a_read_fails_retryably_should_read_that_chunk_again_and_finish(
     tmp_path, fake_s3, small_chunks
 ):
-    # Arrange: the second read never reaches the storage
-    fake_s3.fail_get(2, UNREACHABLE)
+    # Arrange: the first read of the second chunk never reaches the storage
+    fake_s3.fail_range("bytes=1000-1999", UNREACHABLE, times=1)
     destination = tmp_path / "source"
 
     # Act
@@ -596,15 +618,15 @@ def test_download_when_a_read_fails_retryably_should_read_that_chunk_again_and_f
     # Assert
     assert destination.read_bytes() == OBJECT
     assert written == len(OBJECT)
-    assert [call["Range"] for call in fake_s3.get_calls][1:3] == ["bytes=1000-1999", "bytes=1000-1999"]
+    assert _ranges_read(fake_s3).count("bytes=1000-1999") == 2
 
 
 def test_download_when_a_chunk_keeps_failing_retryably_should_give_up_after_two_more_reads(
     tmp_path, fake_s3, small_chunks, fixed_factor, caplog
 ):
-    # Arrange: every read from the second on fails
+    # Arrange: every read of the second chunk fails
     caplog.set_level(logging.DEBUG)
-    fake_s3.fail_get(2, UNREACHABLE, and_every_later_one=True)
+    fake_s3.fail_range("bytes=1000-1999", UNREACHABLE)
     destination = tmp_path / "source"
     waits = _Waits()
 
@@ -616,7 +638,9 @@ def test_download_when_a_chunk_keeps_failing_retryably_should_give_up_after_two_
     # Assert: the source's own failure after three reads of the chunk, a wait before the second and the
     # third (the nominal 0.5 s and 2 s, each times the factor 0.75), and one warning for each that says so
     assert (failure.error_class, failure.code, failure.retryable) == ("source_unavailable", "storage_unreachable", True)
-    assert [call["Range"] for call in fake_s3.get_calls] == ["bytes=0-999"] + ["bytes=1000-1999"] * 3
+    ranges = _ranges_read(fake_s3)
+    assert ranges.count("bytes=1000-1999") == 3
+    assert all(ranges.count(other) <= 1 for other in ranges if other != "bytes=1000-1999")
     assert waits.asked == [0.375, 1.5]
     warnings = [record.getMessage() for record in caplog.records]
     assert [record.levelno for record in caplog.records] == [logging.WARNING, logging.WARNING]
@@ -636,8 +660,7 @@ def test_download_when_a_chunk_fails_retryably_and_then_arrives_should_wait_befo
     tmp_path, fake_s3, small_chunks, fixed_factor, failed_reads, expected_waits
 ):
     # Arrange: the read of the second chunk fails `failed_reads` times before it arrives
-    for call_number in range(2, 2 + failed_reads):
-        fake_s3.fail_get(call_number, UNREACHABLE)
+    fake_s3.fail_range("bytes=1000-1999", UNREACHABLE, times=failed_reads)
     destination = tmp_path / "source"
     waits = _Waits()
 
@@ -646,7 +669,7 @@ def test_download_when_a_chunk_fails_retryably_and_then_arrives_should_wait_befo
 
     # Assert: the nominal 0.5 s, then 2 s, each times the factor 0.75; the chunk is in the file once
     assert waits.asked == expected_waits
-    assert [call["Range"] for call in fake_s3.get_calls].count("bytes=1000-1999") == failed_reads + 1
+    assert _ranges_read(fake_s3).count("bytes=1000-1999") == failed_reads + 1
     assert destination.read_bytes() == OBJECT
     assert written == len(OBJECT)
 
@@ -662,9 +685,10 @@ def test_download_when_a_chunk_fails_retryably_and_then_arrives_should_wait_befo
 def test_download_when_the_next_wait_would_not_end_before_the_deadline_should_neither_wait_nor_read_again(
     tmp_path, fake_s3, small_chunks, long_waits, seconds_left, expected_waits, expected_reads
 ):
-    # Arrange: every read fails retryably, and the deadline has `seconds_left` whenever it is asked; the
-    # waits due are 40 s, then 160 s (the nominal 0.5 s and 2 s, each times the factor 80)
-    fake_s3.fail_get(1, UNREACHABLE, and_every_later_one=True)
+    # Arrange: every read of the second chunk fails retryably, and the deadline has `seconds_left`
+    # whenever it is asked; the waits due are 40 s, then 160 s (the nominal 0.5 s and 2 s, each times the
+    # factor 80)
+    fake_s3.fail_range("bytes=1000-1999", UNREACHABLE)
     destination = tmp_path / "source"
     waits = _Waits()
 
@@ -678,16 +702,16 @@ def test_download_when_the_next_wait_would_not_end_before_the_deadline_should_ne
     # Assert: the last read's own retryable failure, not a deadline failure
     assert (failure.error_class, failure.code, failure.retryable) == ("source_unavailable", "storage_unreachable", True)
     assert waits.asked == expected_waits
-    assert len(fake_s3.get_calls) == expected_reads
+    assert _ranges_read(fake_s3).count("bytes=1000-1999") == expected_reads
     assert not destination.exists()
 
 
 def test_download_when_a_wait_that_fitted_ends_after_the_deadline_passed_should_fail_as_a_deadline_and_not_read_again(
     tmp_path, fake_s3, small_chunks, fixed_factor
 ):
-    # Arrange: every read fails retryably with a minute left on the deadline, and the deadline passes
-    # while the download waits to read the chunk again
-    fake_s3.fail_get(1, UNREACHABLE, and_every_later_one=True)
+    # Arrange: every read of the second chunk fails retryably with a minute left on the deadline, and
+    # the deadline passes while the download waits to read that chunk again
+    fake_s3.fail_range("bytes=1000-1999", UNREACHABLE)
     deadline = _HandPassedDeadline()
     asked: list[float] = []
 
@@ -710,7 +734,7 @@ def test_download_when_a_wait_that_fitted_ends_after_the_deadline_passed_should_
         "deadline_exceeded", "download_deadline_exceeded", False
     )
     assert asked == [0.375]
-    assert len(fake_s3.get_calls) == 1
+    assert _ranges_read(fake_s3).count("bytes=1000-1999") == 1
     assert not destination.exists()
 
 
@@ -718,8 +742,8 @@ def test_download_when_a_read_fails_retryably_and_its_repeat_fails_for_good_shou
     tmp_path, fake_s3, small_chunks, fixed_factor
 ):
     # Arrange: the read of the second chunk never reaches the storage, and its repeat is refused
-    fake_s3.fail_get(2, UNREACHABLE)
-    fake_s3.fail_get(3, client_error("AccessDenied", HTTP_FORBIDDEN, "GetObject"))
+    fake_s3.fail_range("bytes=1000-1999", UNREACHABLE, times=1)
+    fake_s3.fail_range("bytes=1000-1999", client_error("AccessDenied", HTTP_FORBIDDEN, "GetObject"), times=1)
     destination = tmp_path / "source"
     waits = _Waits()
 
@@ -733,7 +757,7 @@ def test_download_when_a_read_fails_retryably_and_its_repeat_fails_for_good_shou
         "source_unavailable", "source_access_denied", False
     )
     assert waits.asked == [0.375]
-    assert [call["Range"] for call in fake_s3.get_calls] == ["bytes=0-999", "bytes=1000-1999", "bytes=1000-1999"]
+    assert _ranges_read(fake_s3).count("bytes=1000-1999") == 2
     assert not destination.exists()
 
 
@@ -748,9 +772,10 @@ def test_download_when_a_read_fails_for_good_should_not_read_again(tmp_path, sma
         lambda: download_source(_source(empty), destination=destination, deadline=_deadline(), sleep=waits)
     )
 
-    # Assert: read once, and waited for nothing
+    # Assert: no chunk read twice (the lanes in flight each read one), and waited for nothing
     assert (failure.error_class, failure.code, failure.retryable) == ("source_unavailable", "source_missing", False)
-    assert len(empty.get_calls) == 1
+    ranges = _ranges_read(empty)
+    assert 1 <= len(ranges) == len(set(ranges))
     assert waits.asked == []
     assert not destination.exists()
 
@@ -758,28 +783,26 @@ def test_download_when_a_read_fails_for_good_should_not_read_again(tmp_path, sma
 def test_download_when_the_source_changes_between_two_chunks_should_fail_as_an_integrity_mismatch(
     tmp_path, fake_s3, small_chunks
 ):
-    # Arrange: after the first chunk the object is replaced by one of the same size and another ETag
+    # Arrange: just before the last chunk is read the object is replaced by one of the same size and
+    # another ETag
     destination = tmp_path / "source"
-
-    def replace_the_object(total_bytes: int) -> None:
+    def replace_the_object() -> None:
         fake_s3.hold(BUCKET, KEY, bytes(len(OBJECT)), OTHER_ETAG)
+
+    source = _ReplacedBefore(_source(fake_s3), 3 * CHUNK_BYTES, replace_the_object)
 
     # Act
     failure = _failure_of(
-        lambda: download_source(
-            _source(fake_s3),
-            destination=destination,
-            deadline=_deadline(),
-            sleep=_Waits(),
-            on_bytes=replace_the_object,
-        )
+        lambda: download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
     )
 
-    # Assert
+    # Assert: the read after the change failed, and was not tried again
     assert (failure.error_class, failure.code, failure.retryable) == (
         "source_integrity_mismatch", "source_changed", False
     )
-    assert len(fake_s3.get_calls) == 2
+    ranges = _ranges_read(fake_s3)
+    assert ranges.count(f"bytes=3000-{len(OBJECT) - 1}") == 1
+    assert len(ranges) == len(set(ranges))
     assert not destination.exists()
 
 
@@ -818,7 +841,8 @@ def test_download_when_a_read_gives_another_length_than_asked_should_fail_as_a_s
     assert (failure.error_class, failure.code, failure.retryable) == (
         "source_integrity_mismatch", "source_size_mismatch", False
     )
-    assert source.reads == [(0, CHUNK_BYTES)]
+    # Not read again: no chunk twice, only the reads the lanes had begun
+    assert 1 <= len(source.reads) == len(set(source.reads))
     assert not destination.exists()
 
 
@@ -839,19 +863,30 @@ def test_download_when_the_deadline_has_passed_should_fail_before_it_reads(tmp_p
     assert not destination.exists()
 
 
-def test_download_when_the_deadline_passes_between_two_chunks_should_stop_reading(tmp_path, small_chunks):
-    # Arrange: the deadline has not passed before the first chunk and has before the second
-    deadline = ScriptedDeadline(False, True)
-    source = _StubSource(3 * CHUNK_BYTES, lambda start, length: bytes(length))
+def test_download_when_the_deadline_passes_while_chunks_are_read_should_start_no_further_read(
+    tmp_path, small_chunks, monkeypatch
+):
+    # Arrange: two lanes and six chunks; the deadline passes once both lanes' first reads are under way
+    # together, before either returns (a barrier's action runs before it lets any of its threads go)
+    monkeypatch.setattr(storage, "DOWNLOAD_LANES", 2)
+    deadline = _HandPassedDeadline()
+    both_under_way = threading.Barrier(2, action=deadline.pass_now, timeout=PROMPT_S)
+
+    def deadline_passes_under_the_first_reads(start: int, length: int) -> bytes:
+        both_under_way.wait()
+        return bytes(length)
+
+    source = _StubSource(6 * CHUNK_BYTES, deadline_passes_under_the_first_reads)
     destination = tmp_path / "source"
 
     # Act
     failure = _failure_of(lambda: download_source(source, destination=destination, deadline=deadline, sleep=_Waits()))
 
-    # Assert
-    assert failure.code == "download_deadline_exceeded"
-    assert source.reads == [(0, CHUNK_BYTES)]
-    assert deadline.asked == 2
+    # Assert: the deadline, final; the two reads in flight were the last ones, and neither counted
+    assert (failure.error_class, failure.code, failure.retryable) == (
+        "deadline_exceeded", "download_deadline_exceeded", False
+    )
+    assert sorted(source.reads) == [(0, CHUNK_BYTES), (CHUNK_BYTES, CHUNK_BYTES)]
     assert not destination.exists()
 
 
@@ -910,16 +945,23 @@ def test_download_when_a_read_ends_after_the_deadline_passed_should_fail_and_kee
 def test_download_when_a_read_stalls_and_the_next_one_arrives_should_wait_read_the_chunk_again_and_finish(
     tmp_path, small_chunks, hold, fixed_factor, monkeypatch
 ):
-    # Arrange: the first read of the first chunk never returns, with a minute left on the deadline and
-    # a ceiling of 50 ms; every later read answers at once
+    # Arrange: the first read of the last chunk (of 332 bytes, the one chunk of that size) never returns,
+    # with a minute left on the deadline and a ceiling of 50 ms; every later read, and every read of
+    # another chunk, answers at once, under a generous ceiling
     stalled = _StalledFirst(hold)
+    last_start = 3 * CHUNK_BYTES
+    last_length = len(OBJECT) - last_start
 
-    def first_read_never_returns(start: int, length: int) -> bytes:
-        stalled.request()
+    def first_read_of_the_last_chunk_never_returns(start: int, length: int) -> bytes:
+        if start == last_start:
+            stalled.request()
         return OBJECT[start : start + length]
 
-    source = _StubSource(len(OBJECT), first_read_never_returns)
-    monkeypatch.setattr(storage, "_request_ceiling_s", stalled.ceiling_s)
+    def ceiling_s(size_bytes: int) -> float:
+        return stalled.ceiling_s(size_bytes) if size_bytes == last_length else GENEROUS_CEILING_S
+
+    source = _StubSource(len(OBJECT), first_read_of_the_last_chunk_never_returns)
+    monkeypatch.setattr(storage, "_request_ceiling_s", ceiling_s)
     destination = tmp_path / "source"
 
     # Act: the kept read is let go only once the download has finished without it
@@ -930,7 +972,7 @@ def test_download_when_a_read_stalls_and_the_next_one_arrives_should_wait_read_t
     # the abandoned read returned in the end is in no file
     assert hold.entered.is_set()
     assert stalled.asked == [0.375]
-    assert source.reads[:2] == [(0, CHUNK_BYTES), (0, CHUNK_BYTES)]
+    assert source.reads.count((last_start, last_length)) == 2
     assert destination.read_bytes() == OBJECT
     assert written == len(OBJECT)
 
@@ -938,15 +980,15 @@ def test_download_when_a_read_stalls_and_the_next_one_arrives_should_wait_read_t
 def test_download_when_a_read_stalls_on_every_attempt_should_fail_retryable_as_stalled_after_three_reads(
     tmp_path, small_chunks, hold, fixed_factor, short_ceiling
 ):
-    # Arrange: no read of the first chunk ever returns, with a minute left on the deadline and a ceiling
-    # of some 50 ms
+    # Arrange: no read of the source's one chunk ever returns, with a minute left on the deadline and a
+    # ceiling of some 50 ms
     kept = _KeptRequests(hold)
 
     def never(start: int, length: int) -> bytes:
         kept()
         return bytes(length)
 
-    source = _StubSource(3 * CHUNK_BYTES, never)
+    source = _StubSource(CHUNK_BYTES, never)
     destination = tmp_path / "source"
     waits = _Waits()
     started_at = time.monotonic()
@@ -971,9 +1013,9 @@ def test_download_when_a_read_stalls_on_every_attempt_should_fail_retryable_as_s
 def test_download_when_the_deadline_passes_under_a_read_that_outlasts_its_ceiling_should_fail_as_a_deadline(
     tmp_path, small_chunks, hold, short_ceiling
 ):
-    # Arrange: a read that never returns under a ceiling of some 50 ms, and a deadline that has a minute
-    # left when the read starts and none by the time the ceiling is reached
-    source = _StubSource(3 * CHUNK_BYTES, _never_answered(hold))
+    # Arrange: a source of one chunk whose read never returns under a ceiling of some 50 ms, and a
+    # deadline that has a minute left when the read starts and none by the time the ceiling is reached
+    source = _StubSource(CHUNK_BYTES, _never_answered(hold))
     destination = tmp_path / "source"
     waits = _Waits()
 
@@ -1009,33 +1051,601 @@ def test_download_when_it_reads_a_chunk_should_hold_each_read_to_the_ceiling_of_
     download_source(_source(fake_s3), destination=tmp_path / "source", deadline=_deadline(), sleep=_Waits())
 
     # Assert
-    assert sizes == [1000, 1000, 1000, 332]
+    assert sorted(sizes) == [332, 1000, 1000, 1000]
 
 
 def test_download_when_no_thread_can_be_started_for_a_read_should_fail_retryably_and_remove_the_file(
-    tmp_path, fake_s3, monkeypatch
+    tmp_path, fake_s3, fixed_factor, monkeypatch
 ):
-    # Arrange: the operating system gives this process no more threads
+    # Arrange: the source's one chunk; its lane starts, but no helper thread can be started for any of its
+    # reads (storage._within)
     destination = tmp_path / "source"
+    real_start = threading.Thread.start
 
-    def no_thread(thread: threading.Thread) -> None:
-        raise RuntimeError(f"can't start new thread for {destination}")
+    def no_thread_for_a_read(thread: threading.Thread) -> None:
+        if thread.name == storage.REQUEST_THREAD_NAME:
+            raise RuntimeError(f"can't start new thread for {destination}")
+        real_start(thread)
+
+    waits = _Waits()
 
     # Act
     with monkeypatch.context() as patched:
-        patched.setattr(threading.Thread, "start", no_thread)
+        patched.setattr(threading.Thread, "start", no_thread_for_a_read)
         with pytest.raises(WorkerFailure) as raised:
-            download_source(_source(fake_s3), destination=destination, deadline=_deadline(), sleep=_Waits())
+            download_source(_source(fake_s3), destination=destination, deadline=_deadline(), sleep=waits)
 
-    # Assert
+    # Assert: a failed attempt that passes, so tried again after each wait (0.5 s and 2 s times the factor
+    # 0.75), then raised as it is; nothing of the interpreter's error goes with it
     failure = raised.value.failure
     assert (failure.error_class, failure.code, failure.retryable) == (
         "resource_exhausted", "storage_request_start_failed", True
     )
+    assert waits.asked == [0.375, 1.5]
     assert str(tmp_path) not in str(raised.value)
     assert raised.value.__cause__ is None and raised.value.__context__ is None
     assert fake_s3.get_calls == []
     assert not destination.exists()
+
+
+# --- the download's lanes ----------------------------------------------------------------------------
+# download_source() reads several chunks at once, one lane (a thread) each. Where a test makes reads wait
+# for one another, every wait is bounded (PROMPT_S): a download that read one chunk at a time would fail
+# the test, never hang it.
+
+
+def _lanes_alive() -> int:
+    """How many lanes of a download are running in this process."""
+    return sum(
+        1
+        for thread in threading.enumerate()
+        if thread.name.startswith(storage.DOWNLOAD_LANE_THREAD_PREFIX) and thread.is_alive()
+    )
+
+
+def _wait_until_lanes_alive_at_most(count: int) -> None:
+    """Return once no more than `count` lanes run; fail the test if that does not happen promptly."""
+    give_up_at_s = time.monotonic() + PROMPT_S
+    while _lanes_alive() > count:
+        assert time.monotonic() < give_up_at_s, "a lane of the download did not end"
+        threading.Event().wait(0.001)
+
+
+def _missing() -> WorkerFailure:
+    return WorkerFailure(Failure("source_unavailable", "source_missing", False, "the source object does not exist"))
+
+
+def test_download_when_the_source_spans_several_chunks_should_have_several_reads_in_flight_at_once(
+    tmp_path, small_chunks
+):
+    # Arrange: every read waits until the reads of all four chunks are under way together; one at a time,
+    # the first read's wait would break off and fail the download
+    all_under_way = threading.Barrier(4, timeout=PROMPT_S)
+    in_flight: list[int] = []
+    most_in_flight: list[int] = [0]
+    counting = threading.Lock()
+
+    def wait_for_the_others(start: int, length: int) -> bytes:
+        with counting:
+            in_flight.append(start)
+            most_in_flight[0] = max(most_in_flight[0], len(in_flight))
+        all_under_way.wait()
+        with counting:
+            in_flight.remove(start)
+        return OBJECT[start : start + length]
+
+    source = _StubSource(len(OBJECT), wait_for_the_others)
+    destination = tmp_path / "source"
+
+    # Act
+    written = download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+
+    # Assert
+    assert most_in_flight[0] == 4
+    assert destination.read_bytes() == OBJECT
+    assert written == len(OBJECT)
+
+
+def test_download_when_chunks_arrive_in_reverse_order_should_still_write_exactly_the_sources_bytes(
+    tmp_path, small_chunks
+):
+    # Arrange: the read of each chunk returns only once the read of the chunk after it has returned
+    starts = list(range(0, len(OBJECT), CHUNK_BYTES))
+    returned = {start: threading.Event() for start in starts}
+    arrival_order: list[int] = []
+
+    def after_the_next_chunk(start: int, length: int) -> bytes:
+        later = start + CHUNK_BYTES
+        if later in returned:
+            assert returned[later].wait(PROMPT_S), "the read of the next chunk never returned"
+        arrival_order.append(start)
+        returned[start].set()
+        return OBJECT[start : start + length]
+
+    source = _StubSource(len(OBJECT), after_the_next_chunk)
+    destination = tmp_path / "source"
+
+    # Act
+    written = download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+
+    # Assert: every chunk at its own place, whatever the order it came in
+    assert arrival_order == list(reversed(starts))
+    assert destination.read_bytes() == OBJECT
+    assert written == len(OBJECT)
+
+
+def test_download_when_a_chunk_fails_for_good_should_start_no_further_read_and_remove_the_partial_file(
+    tmp_path, small_chunks, monkeypatch
+):
+    # Arrange: two lanes and six chunks. The first chunk's read fails for good once the second chunk's
+    # read is under way; that read returns only once the lane that failed has ended
+    monkeypatch.setattr(storage, "DOWNLOAD_LANES", 2)
+    second_under_way = threading.Event()
+
+    def first_fails_while_the_second_is_read(start: int, length: int) -> bytes:
+        if start == 0:
+            assert second_under_way.wait(PROMPT_S), "the second chunk's read never started"
+            raise _missing()
+        second_under_way.set()
+        _wait_until_lanes_alive_at_most(1)
+        return bytes(length)
+
+    source = _StubSource(6 * CHUNK_BYTES, first_fails_while_the_second_is_read)
+    destination = tmp_path / "source"
+
+    # Act
+    failure = _failure_of(
+        lambda: download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+    )
+
+    # Assert: the failure as the source raised it; no chunk beyond the two under way was read
+    assert (failure.error_class, failure.code, failure.retryable) == ("source_unavailable", "source_missing", False)
+    assert sorted(source.reads) == [(0, CHUNK_BYTES), (CHUNK_BYTES, CHUNK_BYTES)]
+    assert _lanes_alive() == 0
+    assert not destination.exists()
+
+
+def test_download_when_one_lane_fills_the_disk_after_another_failed_should_fail_as_a_full_scratch_disk(
+    tmp_path, small_chunks, monkeypatch
+):
+    # Arrange: two chunks. The second chunk's write fails on a full disk, but only once the first chunk's
+    # read, which fails for good, has ended its lane: the full disk is the later failure
+    destination = tmp_path / "source"
+    write_under_way = threading.Event()
+    real_pwrite = os.pwrite
+
+    def disk_full_after_the_other_failure(descriptor: int, data: bytes, offset: int) -> int:
+        if offset != CHUNK_BYTES:
+            return real_pwrite(descriptor, data, offset)
+        write_under_way.set()
+        _wait_until_lanes_alive_at_most(1)
+        raise OSError(errno.ENOSPC, f"no space left for {destination}")
+
+    def first_fails_once_the_write_is_under_way(start: int, length: int) -> bytes:
+        if start == 0:
+            assert write_under_way.wait(PROMPT_S), "the second chunk's write never started"
+            raise _missing()
+        return bytes(length)
+
+    source = _StubSource(2 * CHUNK_BYTES, first_fails_once_the_write_is_under_way)
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "pwrite", disk_full_after_the_other_failure)
+        failure = _failure_of(
+            lambda: download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+        )
+
+    # Assert: a full scratch disk wins, whichever failure came first
+    assert (failure.error_class, failure.code, failure.retryable) == ("resource_exhausted", "scratch_full", True)
+    assert str(tmp_path) not in failure.detail
+    assert not destination.exists()
+
+
+def test_download_when_one_chunk_is_read_again_should_wait_its_retry_waits_while_the_other_lanes_go_on(
+    tmp_path, small_chunks, fixed_factor, monkeypatch
+):
+    # Arrange: two lanes and four chunks. The second chunk fails twice in a way that can pass, then
+    # arrives; its first wait returns only once the third and the fourth chunk were read by the other lane
+    monkeypatch.setattr(storage, "DOWNLOAD_LANES", 2)
+    later_chunks_read = {2 * CHUNK_BYTES: threading.Event(), 3 * CHUNK_BYTES: threading.Event()}
+    failures_left = [2]
+
+    def second_chunk_fails_twice(start: int, length: int) -> bytes:
+        if start in later_chunks_read:
+            later_chunks_read[start].set()
+        if start == CHUNK_BYTES and failures_left[0] > 0:
+            failures_left[0] -= 1
+            raise WorkerFailure(Failure("source_unavailable", "short_read", True, "the storage ended the body early"))
+        return OBJECT[start : start + length]
+
+    asked: list[float] = []
+
+    def wait_for_the_other_lane(seconds: float) -> None:
+        asked.append(seconds)
+        if len(asked) == 1:
+            for read in later_chunks_read.values():
+                assert read.wait(PROMPT_S), "the other lane did not go on while one chunk waited"
+
+    source = _StubSource(len(OBJECT), second_chunk_fails_twice)
+    destination = tmp_path / "source"
+
+    # Act
+    written = download_source(source, destination=destination, deadline=_deadline(), sleep=wait_for_the_other_lane)
+
+    # Assert: the nominal 0.5 s and 2 s, each times the factor 0.75, for that one chunk
+    assert asked == [0.375, 1.5]
+    assert source.reads.count((CHUNK_BYTES, CHUNK_BYTES)) == 3
+    assert destination.read_bytes() == OBJECT
+    assert written == len(OBJECT)
+
+
+def test_download_when_progress_is_asked_for_should_call_it_on_the_callers_thread_only(
+    tmp_path, fake_s3, small_chunks
+):
+    # Arrange
+    callers: set[int] = set()
+    totals: list[int] = []
+
+    def noted(total_bytes: int) -> None:
+        callers.add(threading.get_ident())
+        totals.append(total_bytes)
+
+    # Act
+    download_source(
+        _source(fake_s3), destination=tmp_path / "source", deadline=_deadline(), sleep=_Waits(), on_bytes=noted
+    )
+
+    # Assert: never on a lane's thread, each total larger than the one before, the last the whole size
+    assert callers == {threading.get_ident()}
+    assert all(earlier < later for earlier, later in zip(totals, totals[1:]))
+    assert totals[-1] == len(OBJECT)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(RuntimeError("can't start new thread"), id="no-thread"),
+        pytest.param(OSError(errno.EAGAIN, "resource temporarily unavailable"), id="no-resource"),
+        pytest.param(MemoryError(), id="no-memory"),
+    ],
+)
+def test_download_when_a_lane_cannot_be_started_should_fail_retryably_stop_the_started_lanes_and_leave_no_file(
+    tmp_path, fake_s3, small_chunks, monkeypatch, error
+):
+    # Arrange: the first lane starts, the second cannot
+    destination = tmp_path / "source"
+    real_start = threading.Thread.start
+    lanes_asked: list[str] = []
+
+    def second_lane_cannot_start(thread: threading.Thread) -> None:
+        if thread.name.startswith(storage.DOWNLOAD_LANE_THREAD_PREFIX):
+            lanes_asked.append(thread.name)
+            if len(lanes_asked) == 2:
+                raise error
+        real_start(thread)
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", second_lane_cannot_start)
+        with pytest.raises(WorkerFailure) as raised:
+            download_source(_source(fake_s3), destination=destination, deadline=_deadline(), sleep=_Waits())
+
+    # Assert: typed, carrying nothing of the interpreter's error; the lane that started has ended
+    failure = raised.value.failure
+    assert (failure.error_class, failure.code, failure.retryable) == (
+        "resource_exhausted", "storage_request_start_failed", True
+    )
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert len(lanes_asked) == 2
+    assert _lanes_alive() == 0
+    assert not destination.exists()
+
+
+class _CallerInterrupted(BaseException):
+    """What the caller's thread meets in the middle of a download: no Exception, so no handler of the
+    download's takes it for one of its own failures."""
+
+
+def test_download_when_the_callers_thread_is_interrupted_should_stop_and_join_every_lane_before_it_raises(
+    tmp_path, small_chunks, monkeypatch
+):
+    # Arrange: two lanes and six chunks; the first progress report interrupts the caller's thread while the
+    # other lane's read is under way, and that read returns only once the interruption was raised
+    monkeypatch.setattr(storage, "DOWNLOAD_LANES", 2)
+    interrupted = threading.Event()
+    returned = threading.Event()
+    writes_after_return: list[int] = []
+    real_pwrite = os.pwrite
+
+    def noted_pwrite(descriptor: int, data: bytes, offset: int) -> int:
+        if returned.is_set():
+            writes_after_return.append(offset)
+        return real_pwrite(descriptor, data, offset)
+
+    def later_chunks_wait_for_the_interruption(start: int, length: int) -> bytes:
+        if start > 0:
+            assert interrupted.wait(PROMPT_S), "the caller's thread was never interrupted"
+        return bytes(length)
+
+    def interrupt(total_bytes: int) -> None:
+        interrupted.set()
+        raise _CallerInterrupted()
+
+    source = _StubSource(6 * CHUNK_BYTES, later_chunks_wait_for_the_interruption)
+    destination = tmp_path / "source"
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "pwrite", noted_pwrite)
+        with pytest.raises(_CallerInterrupted):
+            download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits(), on_bytes=interrupt)
+        returned.set()
+        lanes_alive_at_return = _lanes_alive()
+
+    # Assert: no lane outlived the download, so none can write to the descriptor the next file gets
+    assert lanes_alive_at_return == 0
+    assert writes_after_return == []
+    assert len(source.reads) < 6
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    "stop_arrives",
+    [
+        pytest.param("before-the-wait", id="before-the-wait"),
+        pytest.param("during-the-wait", id="during-the-wait"),
+    ],
+)
+def test_download_when_another_lane_fails_for_good_should_make_no_further_attempt_of_a_chunk_being_retried(
+    tmp_path, small_chunks, fixed_factor, monkeypatch, stop_arrives
+):
+    # Arrange: two lanes and four chunks. The second chunk's read fails in a way that can pass; the first
+    # chunk's read fails for good, either before the second's failure is decided (its read returns only once
+    # the other lane has ended) or while its lane waits to read it again (the wait returns only then)
+    monkeypatch.setattr(storage, "DOWNLOAD_LANES", 2)
+    second_under_way = threading.Event()
+    in_the_wait = threading.Event()
+
+    def first_fails_for_good_second_can_pass(start: int, length: int) -> bytes:
+        if start == 0:
+            assert second_under_way.wait(PROMPT_S), "the second chunk's read never started"
+            if stop_arrives == "during-the-wait":
+                assert in_the_wait.wait(PROMPT_S), "the second chunk's lane never began its wait"
+            raise _missing()
+        second_under_way.set()
+        if stop_arrives == "before-the-wait":
+            _wait_until_lanes_alive_at_most(1)
+        raise WorkerFailure(Failure("source_unavailable", "short_read", True, "the storage ended the body early"))
+
+    asked: list[float] = []
+
+    def wait_until_the_other_lane_ended(seconds: float) -> None:
+        asked.append(seconds)
+        in_the_wait.set()
+        _wait_until_lanes_alive_at_most(1)
+
+    source = _StubSource(4 * CHUNK_BYTES, first_fails_for_good_second_can_pass)
+    destination = tmp_path / "source"
+
+    # Act
+    failure = _failure_of(
+        lambda: download_source(
+            source, destination=destination, deadline=_deadline(), sleep=wait_until_the_other_lane_ended
+        )
+    )
+
+    # Assert: the final failure, and the second chunk read once: no wait after the stop, no attempt after it
+    assert (failure.error_class, failure.code, failure.retryable) == ("source_unavailable", "source_missing", False)
+    assert source.reads.count((CHUNK_BYTES, CHUNK_BYTES)) == 1
+    assert asked == ([] if stop_arrives == "before-the-wait" else [0.375])
+    assert sorted(set(source.reads)) == [(0, CHUNK_BYTES), (CHUNK_BYTES, CHUNK_BYTES)]
+    assert not destination.exists()
+
+
+def test_download_when_a_lane_ends_on_a_bug_and_another_fills_the_disk_should_fail_full_and_log_the_bug_by_class(
+    tmp_path, small_chunks, monkeypatch, caplog
+):
+    # Arrange: two chunks read together. The second chunk's write fails on a full disk; then the first
+    # chunk's read fails on a bug, in words that quote what it choked on
+    caplog.set_level(logging.DEBUG)
+    destination = tmp_path / "source"
+    both_under_way = threading.Barrier(2, timeout=PROMPT_S)
+    real_pwrite = os.pwrite
+
+    def disk_full_for_the_second_chunk(descriptor: int, data: bytes, offset: int) -> int:
+        if offset == CHUNK_BYTES:
+            raise OSError(errno.ENOSPC, f"no space left for {destination}")
+        return real_pwrite(descriptor, data, offset)
+
+    def first_ends_on_a_bug_once_the_disk_is_full(start: int, length: int) -> bytes:
+        both_under_way.wait()
+        if start == 0:
+            _wait_until_lanes_alive_at_most(1)
+            raise RuntimeError(ERROR_TEXT_CANARY)
+        return bytes(length)
+
+    source = _StubSource(2 * CHUNK_BYTES, first_ends_on_a_bug_once_the_disk_is_full)
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "pwrite", disk_full_for_the_second_chunk)
+        failure = _failure_of(
+            lambda: download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+        )
+
+    # Assert: the full disk is raised; the bug is not lost, but logged by its class and stack alone
+    assert (failure.error_class, failure.code, failure.retryable) == ("resource_exhausted", "scratch_full", True)
+    bug_lines = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(bug_lines) == 1
+    assert "unexpected RuntimeError" in bug_lines[0].getMessage()
+    assert [told for told in (SECRET_CANARY, ENDPOINT_CANARY, str(tmp_path)) if told in caplog.text] == []
+    assert not destination.exists()
+
+
+def test_make_s3_client_when_a_download_reads_in_lanes_should_keep_a_connection_for_each_lane_and_room_for_repeats():
+    # Act
+    client = make_s3_client(
+        endpoint_url="https://storage.example.invalid",
+        region="auto",
+        access_key_id="test-access-key",
+        secret_access_key="test-secret-key",
+    )
+
+    # Assert: twice the lanes, as the 2.2.0 source session keeps
+    assert client.meta.config.max_pool_connections == 2 * storage.DOWNLOAD_LANES
+
+
+def _download_within_a_bound(call: Callable[[], Any]) -> BaseException | None:
+    """Run `call` on a thread of its own and return what it raised (None when it returned); fail the test
+    when it has not ended within PROMPT_S, so that a download that would hang fails instead."""
+    outcome: list[BaseException | None] = []
+
+    def run() -> None:
+        try:
+            call()
+        except BaseException as error:  # noqa: BLE001 - handed to the test's thread
+            outcome.append(error)
+            return
+        outcome.append(None)
+
+    caller = threading.Thread(target=run, name="test-download-caller", daemon=True)
+    caller.start()
+    caller.join(PROMPT_S)
+    assert not caller.is_alive(), "the download did not end"
+    return outcome[0]
+
+
+# How long the read of a lane whose start failed stays in flight once the other lane has ended, when nothing
+# ends it sooner: long enough that a download that did not wait for that lane has returned meanwhile.
+OUTLIVES_THE_OTHER_LANE_S = 0.5
+
+
+@pytest.mark.parametrize(
+    "lane_begins",
+    [
+        pytest.param("before-start-fails", id="lane-began-before-start-failed"),
+        pytest.param("after-start-failed", id="lane-begins-after-start-failed"),
+    ],
+)
+def test_download_when_a_lanes_start_fails_after_its_thread_was_made_should_end_typed_and_leave_no_lane(
+    tmp_path, small_chunks, monkeypatch, lane_begins
+):
+    # Arrange: two lanes and six chunks. The second lane's thread is made and started, and then start()
+    # fails all the same (as when its wait for the new thread cannot allocate a lock). Either that lane has
+    # begun: the first lane holds the first chunk until the second lane reads the second, and the second
+    # lane's read outlasts the first lane; or it is held back from beginning until the download has ended
+    monkeypatch.setattr(storage, "DOWNLOAD_LANES", 2)
+    real_start = threading.Thread.start
+    second_chunk_under_way = threading.Event()
+    held_back = threading.Event()
+    late_lanes: list[threading.Thread] = []
+    returned = threading.Event()
+    touched_after_return: list[int] = []
+
+    def reads(start: int, length: int) -> bytes:
+        if returned.is_set():
+            touched_after_return.append(start)
+        if lane_begins == "before-start-fails" and start == 0:
+            assert second_chunk_under_way.wait(PROMPT_S), "the second lane never began reading"
+        if lane_begins == "before-start-fails" and start == CHUNK_BYTES:
+            second_chunk_under_way.set()
+            _wait_until_lanes_alive_at_most(1)
+            returned.wait(OUTLIVES_THE_OTHER_LANE_S)
+        return bytes(length)
+
+    def made_then_failed(thread: threading.Thread) -> None:
+        if thread.name != f"{storage.DOWNLOAD_LANE_THREAD_PREFIX}-1":
+            real_start(thread)
+            return
+        if lane_begins == "after-start-failed":
+            run = thread.run
+
+            def held_back_run() -> None:
+                assert held_back.wait(PROMPT_S), "the held-back lane was never let go"
+                run()
+
+            thread.run = held_back_run  # type: ignore[method-assign]
+            late_lanes.append(thread)
+            real_start(thread)
+        else:
+            real_start(thread)
+            assert second_chunk_under_way.wait(PROMPT_S), "the second lane never began reading"
+        raise MemoryError()
+
+    source = _StubSource(6 * CHUNK_BYTES, reads)
+    destination = tmp_path / "source"
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", made_then_failed)
+        raised = _download_within_a_bound(
+            lambda: download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+        )
+        lanes_alive_at_return = _lanes_alive() - len(late_lanes)
+        returned.set()
+        held_back.set()
+        for late in late_lanes:
+            late.join(PROMPT_S)
+
+    # Assert: the typed start failure; no lane outlived the download, and a lane let go after it touched nothing
+    assert isinstance(raised, WorkerFailure)
+    failure = raised.failure
+    assert (failure.error_class, failure.code, failure.retryable) == (
+        "resource_exhausted", "storage_request_start_failed", True
+    )
+    assert lanes_alive_at_return == 0
+    _wait_until_lanes_alive_at_most(0)
+    assert touched_after_return == []
+    assert not destination.exists()
+
+
+def test_download_when_a_lanes_failure_cannot_be_kept_should_still_end_and_not_call_the_copy_whole(
+    tmp_path, small_chunks, monkeypatch
+):
+    # Arrange: the only chunk's read fails for good, and keeping that failure fails too (no memory left)
+    source = _StubSource(CHUNK_BYTES, lambda start, length: (_ for _ in ()).throw(_missing()))
+
+    def no_memory_to_keep_it(copy: object, failure: object) -> None:
+        raise MemoryError()
+
+    destination = tmp_path / "source"
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(storage._ParallelCopy, "_record", no_memory_to_keep_it)
+        raised = _download_within_a_bound(
+            lambda: download_source(source, destination=destination, deadline=_deadline(), sleep=_Waits())
+        )
+
+    # Assert: the lane took itself off the count however it ended, so the download ended; short of the source
+    # with nothing kept, it is a bug, never a whole copy
+    assert isinstance(raised, RuntimeError)
+    assert _lanes_alive() == 0
+    assert not destination.exists()
+
+
+def test_download_when_the_source_is_one_chunk_should_read_it_on_one_lane(tmp_path, fake_s3, monkeypatch):
+    # Arrange: the whole object fits in one chunk
+    real_start = threading.Thread.start
+    lanes: list[str] = []
+
+    def noted_start(thread: threading.Thread) -> None:
+        if thread.name.startswith(storage.DOWNLOAD_LANE_THREAD_PREFIX):
+            lanes.append(thread.name)
+        real_start(thread)
+
+    destination = tmp_path / "source"
+
+    # Act
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", noted_start)
+        written = download_source(_source(fake_s3), destination=destination, deadline=_deadline(), sleep=_Waits())
+
+    # Assert
+    assert len(lanes) == 1
+    assert destination.read_bytes() == OBJECT
+    assert written == len(OBJECT)
 
 
 # --- a source read held to a deadline ---------------------------------------------------------------
@@ -1383,20 +1993,23 @@ def test_download_when_the_destination_is_a_link_should_refuse_it_and_write_noth
 def test_download_when_a_write_fails_should_fail_typed_and_remove_the_partial_file(
     tmp_path, fake_s3, small_chunks, monkeypatch, error_number, expected
 ):
-    # Arrange: the first chunk is written, the second write fails
+    # Arrange: the first chunk is written, every later write fails
     destination = tmp_path / "source"
-    real_write = os.write
+    real_pwrite = os.pwrite
     writes: list[int] = []
+    writes_lock = threading.Lock()
 
-    def failing_second_write(descriptor: int, data: bytes) -> int:
-        writes.append(len(data))
-        if len(writes) == 1:
-            return real_write(descriptor, data)
+    def failing_later_writes(descriptor: int, data: bytes, offset: int) -> int:
+        with writes_lock:
+            writes.append(len(data))
+            first = len(writes) == 1
+        if first:
+            return real_pwrite(descriptor, data, offset)
         raise OSError(error_number, f"cannot write {destination}")
 
     # Act
     with monkeypatch.context() as patched:
-        patched.setattr(os, "write", failing_second_write)
+        patched.setattr(os, "pwrite", failing_later_writes)
         failure = _failure_of(
             lambda: download_source(_source(fake_s3), destination=destination, deadline=_deadline(), sleep=_Waits())
         )
@@ -1404,7 +2017,7 @@ def test_download_when_a_write_fails_should_fail_typed_and_remove_the_partial_fi
     # Assert
     assert (failure.error_class, failure.code, failure.retryable) == expected
     assert str(tmp_path) not in failure.detail
-    assert len(writes) == 2
+    assert len(writes) >= 2
     assert not destination.exists()
 
 
@@ -1522,12 +2135,12 @@ def _download_whose_write_fails(site: str, tmp_path: Path, fake_s3: FakeS3) -> W
         # No stand-in fails here: the directory the file is to be made in does not exist.
         destination = tmp_path / "a-directory-that-is-gone" / "source"
 
-    def failing_write(descriptor: int, data: bytes) -> int:
+    def failing_write(descriptor: int, data: bytes, offset: int) -> int:
         raise OSError(errno.EIO, f"cannot write {destination}")
 
     with pytest.MonkeyPatch.context() as patched:
         if site == A_WRITE_FAILS:
-            patched.setattr(os, "write", failing_write)
+            patched.setattr(os, "pwrite", failing_write)
         if site == THE_CLOSE_FAILS_AFTER_THE_WHOLE_COPY:
             _fail_the_close_of(patched, destination, errno.EIO)
         with pytest.raises(WorkerFailure) as raised:
@@ -1695,11 +2308,12 @@ def test_download_when_a_log_handler_fails_on_the_line_of_a_progress_callback_th
     assert destination.read_bytes() == OBJECT
 
 
-def test_download_when_progress_is_asked_for_should_report_the_running_total_after_each_chunk(
+def test_download_when_progress_is_asked_for_should_report_a_growing_total_of_whole_chunks_up_to_the_size(
     tmp_path, fake_s3, small_chunks
 ):
-    # Arrange
+    # Arrange: every total whole chunks can add up to (three of 1000 bytes and one of 332)
     totals: list[int] = []
+    sums_of_whole_chunks = {thousands * CHUNK_BYTES + tail for thousands in range(4) for tail in (0, 332)}
 
     # Act
     download_source(
@@ -1707,7 +2321,9 @@ def test_download_when_progress_is_asked_for_should_report_the_running_total_aft
     )
 
     # Assert
-    assert totals == [1000, 2000, 3000, len(OBJECT)]
+    assert totals == sorted(set(totals))
+    assert totals[-1] == len(OBJECT)
+    assert set(totals) <= sums_of_whole_chunks
 
 
 def test_download_when_the_progress_callback_raises_should_still_finish(tmp_path, fake_s3, small_chunks):

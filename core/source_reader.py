@@ -31,6 +31,11 @@ S3_READ_TIMEOUT_S = 10
 # One attempt per read: botocore's own retries would be requests the budget never sees. (Its S3
 # region redirector would be another source of them; without_region_redirects() stops it.)
 S3_MAX_ATTEMPTS = 1
+# The connections an S3 client keeps: twice the lanes a download reads with (core/job/storage.py DOWNLOAD_LANES,
+# which imports this module, so the number cannot be imported here; tests/job/test_storage.py holds the two
+# together), so that each lane keeps a connection and a read given up at its ceiling leaves room for its repeat, as
+# the 2.2.0 source session does (core/job/runner.py URL_SESSION_CONNECTIONS).
+S3_MAX_POOL_CONNECTIONS = 16
 # The event every request of an S3 client passes on its way out, and where botocore's region redirector
 # keeps, in the request's context, whether the request was redirected already.
 BEFORE_S3_CALL_EVENT = "before-call.s3"
@@ -108,6 +113,7 @@ def make_s3_client(
                 read_timeout=S3_READ_TIMEOUT_S,
                 retries={"total_max_attempts": S3_MAX_ATTEMPTS, "mode": "standard"},
                 s3={"addressing_style": "path"},
+                max_pool_connections=S3_MAX_POOL_CONNECTIONS,
             ),
         )
     )
