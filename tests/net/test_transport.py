@@ -340,9 +340,6 @@ class _TickingClock(FakeClock):
 class _ProcessClock:
     """The process's own clocks, as a runtime gives them."""
 
-    def now(self) -> dt.datetime:
-        return dt.datetime.now(dt.timezone.utc)
-
     def monotonic(self) -> float:
         return time.monotonic()
 

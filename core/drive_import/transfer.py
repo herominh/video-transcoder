@@ -43,7 +43,6 @@ class TransferPlan:
     part_size: int
     parts: tuple[Part, ...] = field(repr=False)
     stop_line: StopLine = field(repr=False)
-    reject_url_etags: bool = True
 
     def require_valid(self) -> None:
         integers = (self.expected_size, self.part_size, *(part.number for part in self.parts))
@@ -73,7 +72,6 @@ class TransferResult:
 
 @dataclass
 class Tally:
-    job: str | None = None
     bytes_read: int = 0
     parts_written: int = 0
     # The active transfer operation, including buffering/checking downloaded bytes and recording a PUT.
@@ -88,7 +86,7 @@ def transfer(plan: TransferPlan, api_key: str, http: HttpSession, tally: Tally |
     plan.require_valid()
     deadline.require(plan.stop_line, Stage.INPUT)
     counts = tally if tally is not None else Tally()
-    _require_unchanged(plan, api_key, http, plan.stop_line, counts)
+    _require_unchanged(plan, api_key, http, plan.stop_line)
     parts, checksum = _Transfer(plan, api_key, http, plan.stop_line, counts).run()
     deadline.require(plan.stop_line, Stage.VERIFY)
     return TransferResult(plan.expected_size, checksum, tuple(parts))
@@ -97,7 +95,7 @@ def transfer(plan: TransferPlan, api_key: str, http: HttpSession, tally: Tally |
 # --- the metadata again (G-10) -------------------------------------------------------------------------------------
 
 
-def _require_unchanged(job: TransferPlan, api_key: str, http: HttpSession, stop_line: StopLine, tally: Tally) -> None:
+def _require_unchanged(job: TransferPlan, api_key: str, http: HttpSession, stop_line: StopLine) -> None:
     """Ask Google for the file's metadata again and refuse a file that is no longer the pasted one."""
     url = google.metadata_url(job.file_id)
     headers = google.request_headers(api_key, job)
@@ -117,7 +115,7 @@ def _require_unchanged(job: TransferPlan, api_key: str, http: HttpSession, stop_
             if change is not None:
                 raise ImportFailed(change, Stage.METADATA)
             return
-        _log_failed_try(tally, Stage.METADATA, None, attempt)
+        _log_failed_try(Stage.METADATA, None, attempt)
     raise deadline.failed(stop_line, Code.DOWNLOAD_FAILED, Stage.METADATA)
 
 
@@ -348,15 +346,15 @@ class _Transfer:
             {},
             self._stop_line,
             Stage.UPLOAD,
-            lambda attempt: _log_failed_try(self._tally, Stage.UPLOAD, part, attempt),
+            lambda attempt: _log_failed_try(Stage.UPLOAD, part, attempt),
         )
-        if etag is None or (self._job.reject_url_etags and "://" in etag):
+        if etag is None or "://" in etag:
             raise ImportFailed(Code.UPLOAD_FAILED, Stage.UPLOAD)
         self._written.append(CompletedPart(part, etag))
         self._tally.parts_written += 1
 
     def _log_failed_try(self) -> None:
-        _log_failed_try(self._tally, Stage.DOWNLOAD, self._part, self._tries)
+        _log_failed_try(Stage.DOWNLOAD, self._part, self._tries)
 
 
 def _chunks_of(response: HttpResponse) -> Iterator[bytes] | None:
@@ -380,11 +378,11 @@ def _next_chunk(chunks: Iterator[bytes]) -> bytes | _End | _Broken:
             return chunk
 
 
-def _log_failed_try(tally: Tally, stage: Stage, part: int | None, attempt: int) -> None:
+def _log_failed_try(stage: Stage, part: int | None, attempt: int) -> None:
     if part is None:
-        _say(logging.WARNING, "import %s: %s try %d failed", tally.job or "-", stage.value, attempt)
+        _say(logging.WARNING, "acquire: %s try %d failed", stage.value, attempt)
         return
-    _say(logging.WARNING, "import %s: %s of part %d, try %d failed", tally.job or "-", stage.value, part, attempt)
+    _say(logging.WARNING, "acquire: %s of part %d, try %d failed", stage.value, part, attempt)
 
 
 def _say(level: int, message: str, *arguments: object) -> None:
