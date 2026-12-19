@@ -798,3 +798,25 @@ def test_acquire_when_it_ends_in_any_way_should_log_nothing_it_must_keep(
     if code:
         assert [value for value in (*NEVER_SHOWN, *etags) if value in json.dumps(outcome)] == []
     assert [record for record in caplog.records if record.exc_info or record.exc_text] == []
+
+
+def test_transfer_when_tries_fail_should_warn_with_each_ones_stage_part_and_number(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Arrange: the metadata fails once, the second part's download breaks once, its PUT is refused twice
+    def script(session: FakeSession, clock: FakeClock) -> None:
+        session.metadata.append(Fail())
+        session.media.append(Serve(break_after=PART_SIZE + 10))
+        session.puts[part_url(2)] = [Put(500), Put(500)]
+
+    caplog.set_level(logging.WARNING, logger="core.drive_import.transfer")
+    # Act
+    ended, _, _, _ = _transfer(DriveFile(TWO_PARTS), script=script)
+    # Assert
+    assert not isinstance(ended, ImportFailed)
+    assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
+        (logging.WARNING, "acquire: metadata try 1 failed"),
+        (logging.WARNING, "acquire: download of part 2, try 1 failed"),
+        (logging.WARNING, "acquire: upload of part 2, try 1 failed"),
+        (logging.WARNING, "acquire: upload of part 2, try 2 failed"),
+    ]
