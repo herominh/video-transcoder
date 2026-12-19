@@ -15,15 +15,11 @@ the acquire's are core/drive_import/deadline.py's.
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
 from typing import Callable, Protocol
 
 
 class Clock(Protocol):
     """What a run of requests reads the time from and waits with."""
-
-    def now(self) -> datetime:
-        """The wall-clock time, aware and in UTC."""
 
     def monotonic(self) -> float:
         """Seconds on a clock that never steps back."""
@@ -80,9 +76,6 @@ class _Remaining:
 
     def __init__(self, remaining_s: Callable[[], float]) -> None:
         self._remaining_s = remaining_s
-
-    def now(self) -> datetime:
-        return datetime.now(timezone.utc)
 
     def monotonic(self) -> float:
         return -self._remaining_s()

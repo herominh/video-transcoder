@@ -6,7 +6,6 @@ import json
 import logging
 import traceback
 from dataclasses import dataclass, field, replace
-from datetime import datetime
 
 from core.protocol import acquire_messages, messages
 from core.protocol.acquire_claim import AcquireGrant, claim_execution
@@ -46,9 +45,6 @@ class ClaimedAcquire:
 class _Clock:
     def __init__(self, runtime: Runtime[AcquireSettings]) -> None:
         self._runtime = runtime
-
-    def now(self) -> datetime:
-        return self._runtime.clock()
 
     def monotonic(self) -> float:
         return self._runtime.monotonic()
